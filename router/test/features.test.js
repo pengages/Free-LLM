@@ -114,11 +114,14 @@ test('usage: report per provider and model, with pace against the daily limit', 
   assert.equal(groq.requests, 560);
   assert.equal(groq.tokens, 90500);
   assert.equal(groq.limit_requests, 1000);
-  assert.equal(groq.pct_requests, 56);
-  assert.equal(groq.projected_requests, 1120);
+  assert.equal(groq.ok, 555);
+  assert.equal(groq.fail, 5);
+  assert.equal(groq.pct_requests, 55.5);
+  assert.equal(groq.projected_requests, 1110);
+  assert.deepEqual([r.totals.requests, r.totals.ok, r.totals.fail], [605, 595, 10]);
   assert.equal(groq.at_risk, true);
   const or = r.today.providers.find((p) => p.provider === 'openrouter');
-  assert.equal(or.pct_requests, 80);
+  assert.equal(or.pct_requests, 70);
   assert.equal(r.totals.trim_saved_bytes, 2048);
 });
 

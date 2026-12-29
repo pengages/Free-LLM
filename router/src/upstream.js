@@ -142,10 +142,14 @@ export function baseUrl(target) {
 
 // ---------- error classification ----------
 
-const QUOTA_RE = /per[ -]day|daily|quota|exceeded your|monthly|\bRPD\b|\bTPD\b|for today|insufficient_quota|free tier|credits? (?:exhausted|used up)|limit reached/i;
+const DAILY = /per[ _-]?day|daily|\b[RT]PD\b|for today|\/day/i;
+const WEEKLY = /per[ _-]?week|weekly|\b[RT]PW\b|\/week/i;
+const BURST = /per[ _-]?(?:second|minute)|\b[RT]P[MS]\b|\/(?:min|sec)|concurren/i;
+const CREDITS = /(?:insufficient|out of|no more|depleted|expired)[ _-](?:free |promo(?:tional)? )?credits?|credits?.{0,25}(?:exhausted|depleted|expired|used up|insufficient)|insufficient.balance/i;
+const ENTITLEMENT = /entitl|(?:not|no longer) (?:available|included|allowed|enabled|supported) (?:on|for|in) (?:your|the|this|free)|(?:upgrade|paid plan|subscription) required|requires? (?:a )?(?:paid plan|subscription)|(?:no|denied|do not have|does not have) access to|permission denied for model/i;
 
-function retryAfterFrom(headers, text) {
-  const h = headers?.get?.('retry-after') ?? headers?.get?.('x-ratelimit-reset-requests') ?? headers?.get?.('x-ratelimit-reset');
+function retryAfterFrom(headers, text, metric) {
+  const h = headers?.get?.('retry-after') ?? headers?.get?.('x-ratelimit-reset-' + (metric || 'requests')) ?? headers?.get?.('x-ratelimit-reset') ?? headers?.get?.('ratelimit-reset');
   let ms = h != null ? parseDuration(h) : null;
   if (ms != null && ms > 10 * 365 * 86400e3) ms = null;
   if (ms == null && text) {
@@ -176,7 +180,7 @@ export function classify(status, text, headers, { hasTools, hasImages, anonymous
   const over = msg.match(/exceeded by (\d{1,9}) tokens?/i);
   if (over) extra.exceededBy = Number(over[1]);
 
-  if (status === 410 || (status >= 400 && status < 500 && status !== 429 && status !== 413 && GONE_RE.test(msg) && !PARAM_RE.test(msg))) {
+  if (status === 410 || (status >= 400 && status < 500 && status !== 429 && status !== 413 && GONE_RE.test(msg) && !PARAM_RE.test(msg) && !ENTITLEMENT.test(msg))) {
     return new UpstreamError('gone', status, msg);
   }
   // OpenRouter-style "No endpoints found that support tool use" (404): the model is fine
@@ -185,20 +189,32 @@ export function classify(status, text, headers, { hasTools, hasImages, anonymous
     return new UpstreamError('no_tools', status, msg);
   }
 
+  if (status >= 400 && status < 500 && status !== 413) {
+    // Some providers put the only useful signal in error.code or error.type.
+    const signal = msg + ' ' + (String(text).match(/"(?:code|type|quotaId)"\s*:\s*"[^"]+"/g) || []).join(' ');
+    const period = WEEKLY.test(signal) ? 'weekly' : DAILY.test(signal) ? 'daily' : undefined;
+    const metric = /tokens?|\bTP[DW]\b/i.test(signal) ? 'tokens' : /requests?|\bRP[DW]\b/i.test(signal) ? 'requests' : undefined;
+    const retryAfterMs = retryAfterFrom(headers, text, metric);
+    if (CREDITS.test(signal)) return new UpstreamError('credits', status, msg, { metric: 'credits', period, retryAfterMs });
+    if (ENTITLEMENT.test(signal)) return new UpstreamError('entitlement', status, msg, { retryAfterMs });
+    if (status === 402) return new UpstreamError('credits', status, msg, { metric: 'credits', period, retryAfterMs });
+    const calendarLimit = period && (status === 429 || /quota|limit|allowance|exhaust|exceed|used up/i.test(signal));
+    const exhausted = !BURST.test(signal) && /quota|monthly|allowance.{0,20}(?:exhausted|exceeded)/i.test(signal);
+    if (calendarLimit || exhausted) {
+      return new UpstreamError('quota', status, msg, { period, metric, retryAfterMs });
+    }
+    if (status === 429 || /rate[ _-]limit|too many requests/i.test(signal)) return new UpstreamError('rate_limit', status, msg, { retryAfterMs });
+  }
   if (status === 401 || status === 403) {
-    if (anonymous || /model|entitl|access to|not allowed|permission/i.test(msg)) return new UpstreamError(anonymous ? 'rate_limit' : 'not_found', status, msg, { retryAfterMs: anonymous ? 24 * 3600e3 : undefined });
+    if (anonymous) return new UpstreamError('rate_limit', status, msg, { retryAfterMs: 24 * 3600e3 });
+    if (/model|access to|not allowed|permission/i.test(msg)) return new UpstreamError('entitlement', status, msg);
     return new UpstreamError('auth', status, msg);
   }
-  if (status === 402) return new UpstreamError('credits', status, msg);
   if (status === 404) return new UpstreamError('not_found', status, msg);
   if (status === 413) return new UpstreamError('context', status, msg, extra);
   if (status === 408 || status === 504 || status === 524) return new UpstreamError('timeout', status, msg);
-  if (status === 429) {
-    return new UpstreamError(QUOTA_RE.test(msg) ? 'quota' : 'rate_limit', status, msg, { retryAfterMs: retryAfterFrom(headers, text) });
-  }
   if (status === 400 || status === 422 || status === 409) {
     if (/model.{0,60}(not (?:be )?found|does not exist|unavailable|not supported|decommission|deprecated|no longer|invalid model|unknown model)|no (?:such|eligible) (?:model|worker)/i.test(msg)) return new UpstreamError('not_found', status, msg);
-    if (/rate limit|too many requests/i.test(msg)) return new UpstreamError(QUOTA_RE.test(msg) ? 'quota' : 'rate_limit', status, msg, { retryAfterMs: retryAfterFrom(headers, text) });
     if (hasTools && /tool|function call|function_call/i.test(msg)) return new UpstreamError('no_tools', status, msg);
     if (hasImages && /image|vision|multimodal|multi-modal|image_url/i.test(msg)) return new UpstreamError('no_vision', status, msg);
     if (/context|too long|too many tokens|reduce the length|max_tokens|max_completion|maximum.{0,20}tokens|token limit/i.test(msg)) return new UpstreamError('context', status, msg, extra);
@@ -257,6 +273,16 @@ export async function callChat(target, body, { signal, timeoutMs = 300000, conne
   return { events, headers: res.headers, abort: () => ctrl.abort() };
 }
 
+// Some OpenAI-compatible providers return a successful HTTP response
+// containing an error object, including in the first stream chunk.
+function embeddedError(j, headers) {
+  const text = JSON.stringify(j);
+  const code = Number(j.error.code) || Number(j.status);
+  if (code >= 400 && code < 600) return classify(code, text, headers);
+  const error = classify(400, text, headers);
+  return error.kind === 'bad_request' ? classify(500, text, headers) : error;
+}
+
 async function* parseJsonResponse(res, cleanup) {
   let j;
   try {
@@ -265,7 +291,7 @@ async function* parseJsonResponse(res, cleanup) {
   } finally {
     cleanup();
   }
-  if (j.error) throw classify(Number(j.error.code) || Number(j.status) || 500, JSON.stringify(j), null, {});
+  if (j.error) throw embeddedError(j, res.headers);
   const ch = j.choices?.[0] || {};
   const msg = ch.message || {};
   const reasoning = msg.reasoning_content ?? msg.reasoning;
@@ -296,10 +322,7 @@ async function* parseSse(res, ctrl, cleanup) {
     if (payload === '[DONE]') { finished ||= 'stop'; return; }
     let j;
     try { j = JSON.parse(payload); } catch { return; }
-    if (j.error) {
-      const e = j.error;
-      throw classify(Number(e.code) >= 400 ? Number(e.code) : (/rate|quota|limit/i.test(e.message || '') ? 429 : 500), JSON.stringify(j), null, {});
-    }
+    if (j.error) throw embeddedError(j, res.headers);
     if (j.usage && (j.usage.prompt_tokens || j.usage.completion_tokens)) yield { t: 'usage', in: j.usage.prompt_tokens || 0, out: j.usage.completion_tokens || 0 };
     for (const ch of j.choices || []) {
       if ((ch.index ?? 0) !== 0) continue;
@@ -365,7 +388,10 @@ export async function callJson(target, path, body, { signal, timeoutMs = 120000 
   }
   const text = await res.text();
   if (!res.ok) throw classify(res.status, text, res.headers, { anonymous: target.key.anonymous });
-  try { return { json: JSON.parse(text), headers: res.headers }; } catch { throw new UpstreamError('server', 200, 'Invalid JSON from provider'); }
+  let json;
+  try { json = JSON.parse(text); } catch { throw new UpstreamError('server', 200, 'Invalid JSON from provider'); }
+  if (json?.error) throw embeddedError(json, res.headers);
+  return { json, headers: res.headers };
 }
 
 /** Raw stream pass-through (legacy /completions with stream:true). */

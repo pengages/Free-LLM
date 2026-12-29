@@ -7,6 +7,7 @@ import { PATHS, providerKeys, providerAccountId, hostOf, chainDef } from './conf
 import { proxyFor } from './proxy.js';
 import { trimToolOutputs } from './trim.js';
 import * as st from './state.js';
+import { quotaRules } from './quota.js';
 import { buildBody, callChat, callJson, UpstreamError } from './upstream.js';
 import { thinkStripper, toolRescuer } from './filters.js';
 import { estimateTokens, modelKey, sha1, uid, HttpError, contentText } from './util.js';
@@ -111,7 +112,10 @@ export function allTargets(cfg, kind = 'chat') {
       if (model.kind !== kind || disabled.has(model.id)) continue;
       // An older cached / bundled catalog may still list a model the live catalog dropped.
       if (st.isRetired(prov.slug, model.id)) continue;
-      for (const key of keys) out.push({ id: `${prov.slug}/${model.id}#${key.id}`, provider: prov, model, key, accountId, proxy });
+      for (const key of keys) {
+        const rules = quotaRules(prov.slug, model.id, key, cfg.quota_policies, accountId);
+        out.push({ id: `${prov.slug}/${model.id}#${key.id}`, provider: prov, model, key, accountId, proxy, rules });
+      }
     }
   }
   return out;
@@ -215,7 +219,7 @@ export function describeChain(cfg, name) {
   const cat = catalog();
   const entries = ch.models.map((e) => {
     const ts = all.filter((t) => chainEntryMatches(e, t));
-    const ready = ts.filter((t) => !st.unavailableReason(t.provider.slug, t.model.id, t.key.id));
+    const ready = ts.filter((t) => !st.unavailableReason(t.provider.slug, t.model.id, t.key.id, t));
     let status = ready.length ? 'ready' : ts.length ? 'busy' : 'unavailable';
     if (!ts.length) {
       const i = e.indexOf('/');
@@ -317,7 +321,7 @@ function eligible(targets, req) {
     r[s] = (r[s] || 0) + 1;
   };
   for (const t of targets) {
-    const why = st.unavailableReason(t.provider.slug, t.model.id, t.key.id, needs);
+    const why = st.unavailableReason(t.provider.slug, t.model.id, t.key.id, { ...needs, rules: t.rules });
     if (why) { skip(t, why); continue; }
     const ctx = st.learnedContext(t.provider.slug, t.model.id) || t.model.ctx;
     if (ctx && req._promptTokens + 256 > ctx) { skip(t, 'context too small'); continue; }
@@ -484,6 +488,8 @@ export async function* runChat(cfg, req, ctx = {}) {
     if (tries >= maxAttempts) break;
     const slug = t.provider.slug;
     if (deadProviders.has(slug)) continue;
+    // An earlier attempt may just have exhausted a shared allowance.
+    if (st.unavailableReason(slug, t.model.id, t.key.id, t)) continue;
     if ((perProvider[slug] || 0) >= providerCap) continue;
     perProvider[slug] = (perProvider[slug] || 0) + 1;
     tries++;
@@ -494,7 +500,10 @@ export async function* runChat(cfg, req, ctx = {}) {
     let streamUp = !st.modelFacts(slug, t.model.id).no_stream;
     let maxTok = maxTokensFor(req, t);
     for (let sub = 0; sub < 4; sub++) {
+      if (sub && st.quotaPause(t.rules)) break;
       const t0 = Date.now();
+      const release = st.reserveQuota(t.rules);
+      let settled = false;
       try {
         const body = buildBody(req, t, { strict, stream: streamUp, dropImages, maxTokens: maxTok });
         const { events, headers } = await callChat(t, body, {
@@ -552,7 +561,9 @@ export async function* runChat(cfg, req, ctx = {}) {
           }
         } catch (e) {
           // Mid-stream failure: we can't switch provider any more — tell the client.
-          st.recordFailure(slug, t.model.id, t.key.id, e.kind || 'network', { message: e.message });
+          st.recordFailure(slug, t.model.id, t.key.id, e.kind || 'network', { ...e, message: e.message, rules: t.rules });
+          settled = true;
+          Object.assign(log.attempts.at(-1), { ok: false, kind: e.kind || 'network' });
           log.status = 502; log.error = `stream interrupted: ${e.message}`; log.ms = Date.now() - started;
           logRequest(cfg, log);
           throw new HttpError(502, `The provider (${t.provider.name}) dropped the connection mid-answer: ${e.message}`, 'upstream_interrupted');
@@ -564,37 +575,40 @@ export async function* runChat(cfg, req, ctx = {}) {
         if (sawTool && finish === 'stop') finish = 'tool_calls';
         const outEst = estimateTokens(record.filter((e) => e.t === 'text' || e.t === 'tool_args').map((e) => e.v).join(''));
         const u = { t: 'usage', in: usage?.in || req._promptTokens, out: usage?.out || outEst };
+        const total = Date.now() - t0;
+        if (sawTool) st.recordToolsOk(slug, t.model.id);
+        st.recordSuccess(slug, t.model.id, t.key.id, { latency: total, ttft, tokensIn: u.in, tokensOut: u.out, rules: t.rules });
+        settled = true;
+        release();
         record.push(u);
         yield u;
         record.push({ t: 'finish', reason: finish });
         yield { t: 'finish', reason: finish };
 
-        const total = Date.now() - t0;
-        if (sawTool) st.recordToolsOk(slug, t.model.id);
-        st.recordSuccess(slug, t.model.id, t.key.id, { latency: total, ttft, tokensIn: u.in, tokensOut: u.out });
         log.status = 200; log.ms = Date.now() - started; log.tokens_in = u.in; log.tokens_out = u.out; log.finish = finish;
         logRequest(cfg, log);
         if (ck) cachePut(cfg, ck, { events: record, served: log.served, provider: slug, model: t.model.id });
         return;
       } catch (e) {
-        if (e instanceof HttpError) throw e;
+        if (settled || e instanceof HttpError) throw e;
         if (e.kind === 'aborted' || ctx.signal?.aborted) {
           log.status = 499; log.error = 'client disconnected'; log.ms = Date.now() - started;
           logRequest(cfg, log);
           return;
         }
         const kind = e.kind || 'network';
+        settled = true;
         lastErr = e;
         log.attempts.push({ target: `${slug}/${t.model.id}`, ok: false, kind, status: e.status, ms: Date.now() - t0, error: String(e.message).slice(0, 200) });
         // Same-target retries for fixable problems.
-        if (kind === 'bad_request' && !strict) { strict = true; if (e.maxTokens) maxTok = Math.min(maxTok || e.maxTokens, e.maxTokens); continue; }
+        if (kind === 'bad_request' && !strict) { st.recordRetry(slug, t.model.id, kind); strict = true; if (e.maxTokens) maxTok = Math.min(maxTok || e.maxTokens, e.maxTokens); continue; }
         if (kind === 'context' && e.maxTokens && (!maxTok || maxTok > e.maxTokens)) { st.recordFailure(slug, t.model.id, t.key.id, 'context', { maxTokens: e.maxTokens, ctx: e.ctx }); maxTok = e.maxTokens; continue; }
         if (kind === 'context' && !shrunk) {
           const retryWith = contextRetryTokens(e, maxTok, req);
-          if (retryWith) { shrunk = true; maxTok = retryWith; continue; }
+          if (retryWith) { st.recordRetry(slug, t.model.id, kind); shrunk = true; maxTok = retryWith; continue; }
         }
-        if (kind === 'bad_request' && /stream/i.test(e.message) && streamUp) { st.modelFacts(slug, t.model.id).no_stream = true; streamUp = false; continue; }
-        st.recordFailure(slug, t.model.id, t.key.id, kind, { message: e.message, retryAfterMs: e.retryAfterMs, maxTokens: e.maxTokens, ctx: e.ctx, promptCap: kind === 'context' ? learnedPromptCap(e, maxTok, req) : null });
+        if (kind === 'bad_request' && /stream/i.test(e.message) && streamUp) { st.recordRetry(slug, t.model.id, kind); st.modelFacts(slug, t.model.id).no_stream = true; streamUp = false; continue; }
+        st.recordFailure(slug, t.model.id, t.key.id, kind, { ...e, message: e.message, rules: t.rules, promptCap: kind === 'context' ? learnedPromptCap(e, maxTok, req) : null });
         // A provider that is down is skipped for the rest of this request — but in a chain the
         // user listed each model on purpose, so one model's server error does not skip its siblings.
         if (kind === 'network' || kind === 'timeout' || (kind === 'server' && e.status !== 503 && !plan.chain)) deadProviders.add(slug);
@@ -604,6 +618,9 @@ export async function* runChat(cfg, req, ctx = {}) {
         if (kind === 'gone') { tries--; perProvider[slug]--; }
         if (kind === 'context' && ++contextFails <= 12) tries--;
         break;
+      } finally {
+        release();
+        if (!settled) st.recordRetry(slug, t.model.id, 'aborted');
       }
     }
     // Three different providers rejecting the same request → it's the request.
@@ -623,7 +640,7 @@ export async function* runChat(cfg, req, ctx = {}) {
   if (sk) msg += ` Not tried: ${sk}.`;
   if (notReached && tries >= maxAttempts) msg += ` ${notReached} other model${notReached > 1 ? 's were' : ' was'} not reached (max_attempts is ${maxAttempts}).`;
   if (failed.includes('context') && failed.every((k) => k === 'context' || k === 'gone')) msg += ` ${sizeNote()}`;
-  else if (failed.length && failed.every((k) => k === 'rate_limit' || k === 'quota')) msg += ' Free limits reset over time (daily ones usually at midnight UTC); adding more providers in the dashboard makes this rarer.';
+  else if (failed.some((k) => ['quota', 'credits', 'entitlement', 'rate_limit'].includes(k))) msg += ' Check Activity in the dashboard for the affected limits and reset times.';
   else msg += ' They usually recover within a minute; adding more providers in the dashboard makes this rarer.';
   throw new HttpError(503, msg, 'all_failed');
 }
@@ -699,22 +716,32 @@ export async function runEmbeddings(cfg, body, ctx = {}) {
   const plan = resolve(cfg, body.model || 'auto', all);
   let ordered = plan.exact?.length ? plan.exact : [];
   if (!plan.exact) {
-    ordered = all
-      .filter((t) => !st.unavailableReason(t.provider.slug, t.model.id, t.key.id))
-      .sort((a, b) => st.health(b.provider.slug, b.model.id, b.key.id).reliability - st.health(a.provider.slug, a.model.id, a.key.id).reliability);
+    ordered = plan.chain ? chainOrder(plan.chainModels, all, req) : [];
+    if (!plan.chain || plan.profile) {
+      const rest = all.filter((t) => !ordered.includes(t))
+        .sort((a, b) => st.health(b.provider.slug, b.model.id, b.key.id).reliability - st.health(a.provider.slug, a.model.id, a.key.id).reliability);
+      ordered.push(...rest);
+    }
   }
   let last;
-  for (const t of ordered.slice(0, cfg.max_attempts || 8)) {
+  let attempts = 0;
+  for (const t of ordered) {
+    if (st.unavailableReason(t.provider.slug, t.model.id, t.key.id, t)) continue;
+    if (++attempts > (cfg.max_attempts || 8)) break;
+    const release = st.reserveQuota(t.rules);
     const t0 = Date.now();
     try {
-      const { json } = await callJson(t, '/embeddings', { ...body, model: t.model.id }, { signal: ctx.signal });
-      st.recordSuccess(t.provider.slug, t.model.id, t.key.id, { latency: Date.now() - t0, tokensIn: json.usage?.prompt_tokens || req._promptTokens });
+      const { json, headers } = await callJson(t, '/embeddings', { ...body, model: t.model.id }, { signal: ctx.signal });
+      st.recordRateHeaders(t.provider.slug, t.key.id, headers);
+      st.recordSuccess(t.provider.slug, t.model.id, t.key.id, { latency: Date.now() - t0, tokensIn: json.usage?.prompt_tokens || req._promptTokens, rules: t.rules });
       logRequest(cfg, { id: uid('req_', 16), ts: new Date().toISOString(), endpoint: 'embeddings', requested: body.model || 'auto', served: `${t.provider.slug}/${t.model.id}`, status: 200, ms: Date.now() - t0 });
       return { ...json, model: `${t.provider.slug}/${t.model.id}` };
     } catch (e) {
       last = e;
-      st.recordFailure(t.provider.slug, t.model.id, t.key.id, e.kind || 'network', { message: e.message, retryAfterMs: e.retryAfterMs });
+      st.recordFailure(t.provider.slug, t.model.id, t.key.id, e.kind || 'network', { ...e, message: e.message, rules: t.rules });
       if (e.kind === 'bad_request') break;
+    } finally {
+      release();
     }
   }
   throw new HttpError(last?.kind === 'bad_request' ? 400 : 503, `Embeddings failed: ${last?.message || 'no provider available'}`, 'all_failed');
@@ -744,7 +771,7 @@ export function capabilities(t) {
  */
 export function listModels(cfg, { all = false, ready = false } = {}) {
   let targets = allTargets(cfg, 'chat');
-  const isReady = (t) => !st.unavailableReason(t.provider.slug, t.model.id, t.key.id);
+  const isReady = (t) => !st.unavailableReason(t.provider.slug, t.model.id, t.key.id, t);
   const readyIds = new Set(targets.filter(isReady).map((t) => t.id));
   if (ready) targets = targets.filter((t) => readyIds.has(t.id));
   const seen = new Map();
@@ -814,15 +841,23 @@ export async function probeGuests(cfg) {
     if (!byProvider.has(t.provider.slug)) byProvider.set(t.provider.slug, []);
     byProvider.get(t.provider.slug).push(t);
   }
+  let probed = 0;
   const probeOne = async (t) => {
+    if (st.unavailableReason(t.provider.slug, t.model.id, t.key.id, t)) return;
+    const release = st.reserveQuota(t.rules);
+    probed++;
     st.modelFacts(t.provider.slug, t.model.id).probed_at = Date.now();
     const t0 = Date.now();
     try {
-      const { events } = await callChat(t, buildBody({ messages: [{ role: 'user', content: 'Reply with: OK' }] }, t, { maxTokens: 8 }), { timeoutMs: 30000, connectTimeoutMs: 20000 });
-      for await (const _ of events) { /* drain */ }
-      st.recordSuccess(t.provider.slug, t.model.id, t.key.id, { latency: Date.now() - t0 });
+      const { events, headers } = await callChat(t, buildBody({ messages: [{ role: 'user', content: 'Reply with: OK' }] }, t, { maxTokens: 8 }), { timeoutMs: 30000, connectTimeoutMs: 20000 });
+      st.recordRateHeaders(t.provider.slug, t.key.id, headers);
+      let usage;
+      for await (const e of events) if (e.t === 'usage') usage = e;
+      st.recordSuccess(t.provider.slug, t.model.id, t.key.id, { latency: Date.now() - t0, tokensIn: usage?.in, tokensOut: usage?.out, rules: t.rules });
     } catch (e) {
-      st.recordFailure(t.provider.slug, t.model.id, t.key.id, e.kind || 'network', { message: e.message, retryAfterMs: e.retryAfterMs });
+      st.recordFailure(t.provider.slug, t.model.id, t.key.id, e.kind || 'network', { ...e, message: e.message, rules: t.rules });
+    } finally {
+      release();
     }
   };
   const worker = async (list) => {
@@ -833,5 +868,5 @@ export async function probeGuests(cfg) {
   };
   await Promise.all([...byProvider.values()].map(worker));
   st.saveState();
-  return { probed: due.length };
+  return { probed };
 }

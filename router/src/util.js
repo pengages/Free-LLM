@@ -58,6 +58,7 @@ export function estimateTokens(value) {
 export function parseDuration(v) {
   if (v == null || v === '') return null;
   const s = String(v).trim();
+  if (/^\d{10}$|^\d{13}$/.test(s)) return Math.max(0, Number(s) * (s.length === 10 ? 1000 : 1) - Date.now());
   if (/^\d+(\.\d+)?$/.test(s)) return Math.round(parseFloat(s) * 1000);
   let ms = 0;
   let matched = false;

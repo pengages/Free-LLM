@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { uid } from './util.js';
+import { validateQuotas } from './quota.js';
 
 export const HOME = process.env.FREE_LLM_HOME || path.join(os.homedir(), '.free-llm');
 export const PATHS = {
@@ -80,6 +81,7 @@ export const DEFAULTS = {
   // { models: [...], fallback: true|false } to override chain_fallback for one chain.
   chains: {},
   chain_fallback: true, // after the last model of a chain, fall back to normal routing
+  quota_policies: {}, // provider slug → list of scoped allowances
   // Shorten very long tool outputs (build logs, test runs…) before they use up free context.
   trim_tool_outputs: { enabled: true, max_kb: 24, head_kb: 8, tail_kb: 8, recent_factor: 2, collapse_repeats: 3, strip_ansi: true },
   // Outgoing proxy for provider and catalog requests: "http://host:3128", "socks5://user:pass@host:1080".
@@ -151,6 +153,7 @@ export function loadConfig() {
     }
   }
   const cfg = deepMerge(structuredClone(DEFAULTS), raw);
+  validateQuotas(cfg.quota_policies);
   // Aliases: user entries win, but keep defaults for anything not overridden.
   cfg.aliases = { ...DEFAULTS.aliases, ...(raw.aliases || {}) };
   let changed = false;
@@ -204,7 +207,7 @@ export function providerKeys(cfg, slug, host = null) {
     if (host && !k.host) { k.host = host; pinned = true; }
     if (host && k.host !== host) continue;
     try {
-      out.push({ id: k.id, label: k.label || '', value: decrypt(k.value), host: k.host || null });
+      out.push({ id: k.id, label: k.label || '', value: decrypt(k.value), host: k.host || null, quota_group: k.quota_group });
     } catch {
       // wrong master key → skip silently, doctor reports it
     }

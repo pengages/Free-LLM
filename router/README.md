@@ -197,6 +197,37 @@ Then send `chain:mycode` as the model name (or `auto:mycode`, as long as no buil
 
 ---
 
+## Quota policies
+
+The dashboard’s **Activity** tab separates upstream attempts (`requests`), successes (`ok`) and failures (`fail`). A retry counts as another attempt. Only successes spend local allowances. Cache hits and skipped routes spend nothing. The catalog’s daily estimates use successes for request percentages and projections. Catalog estimates alone never block routing.
+
+Add `quota_policies` to `~/.free-llm/config.json` and restart, or send the same object to `POST /admin/api/settings` to replace all policies live. Use provider slugs and your own limits. These numbers are examples.
+
+```json
+{
+  "quota_policies": {
+    "example-cloud": [
+      { "scope": "provider", "metric": "requests", "period": "daily", "limit": 1000, "reset_utc": "07:00" },
+      { "scope": "account", "metric": "tokens", "period": "daily", "limit": 200000 },
+      { "scope": "model", "model": "org/model-id", "metric": "tokens", "period": "rolling", "window_seconds": 18000, "limit": 50000 },
+      { "scope": "account", "metric": "requests", "period": "weekly", "reset_day": 1, "reset_utc": "09:30", "limit": 3000 }
+    ],
+    "example-trial": [
+      { "scope": "account", "metric": "credits", "period": "lifetime", "limit": 10, "credits_per_request": 0.25 }
+    ]
+  }
+}
+```
+
+- **Scope** determines what shares a counter. `provider` covers all keys and models. `account` uses the provider account ID when required, otherwise each saved key has its own allowance. Set the same nonsecret `quota_group` on multiple entries in `providers.<slug>.keys` to group them. `model` pools keys for one model ID. Omit `model` to give each model its own counter.
+- **Periods** reset at midnight UTC by default. Set `reset_utc` in 24-hour UTC and `reset_day` from 0 (Sunday) to 6 (Saturday), default Monday. Rolling token samples expire individually after `window_seconds`. Lifetime allowances never reset on a timer. Credits cost one per successful call unless you set a fixed `credits_per_request`.
+- **Counting** starts when a policy is enabled. Counters persist in `state.json` across restarts and changes to the limit. Token usage includes input and output, with estimates when usage is missing. In-flight calls reserve requests and fixed credits. Final token counts arrive at completion, so one large answer or concurrent answers can exceed a token ceiling.
+- **Provider errors** can pause a route earlier. The router prefers a matching model-specific policy, then the first matching policy in configuration order. A provider retry time takes priority for renewable allowances. With no match, reported quotas pause that model until midnight UTC (Monday for weekly limits), and exhausted credits pause the account indefinitely. Temporary throttling, access restrictions, retired models and server errors use separate health checks. Clearing cooldowns leaves quota counters and reported exhaustion intact.
+
+**Activity → Quota status** and `GET /admin/api/usage` show the affected scope, usage, reason and next eligible time. API timestamps use Unix milliseconds. Named chains skip unavailable entries in order and retry the first eligible entry on the next request. A strict chain (`fallback: false`) returns 503 when no entry can answer.
+
+---
+
 ## What's inside
 
 **APIs it speaks** — so almost every tool just works:

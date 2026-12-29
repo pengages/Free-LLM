@@ -837,7 +837,7 @@ async function cmdUsage() {
   out(bold(`Today (${rep.today.day}, UTC)`) + dim(`  — ${Math.round(rep.today.fraction_of_day * 100)}% of the day gone; "pace" = projected use by midnight UTC`));
   if (!rep.today.providers.length) out(dim('  No request yet today.'));
   for (const p of rep.today.providers) {
-    const lim = [p.limit_requests ? `${fmtNum(p.requests)}/${fmtNum(p.limit_requests)} req (${p.pct_requests}%)` : `${fmtNum(p.requests)} req`, p.limit_tokens ? `${fmtNum(p.tokens)}/${fmtNum(p.limit_tokens)} tokens (${p.pct_tokens}%)` : `${fmtNum(p.tokens)} tokens`].join(' · ');
+    const lim = [`${fmtNum(p.requests)} attempts, ${fmtNum(p.fail)} failed`, p.limit_requests ? `${fmtNum(p.ok)}/${fmtNum(p.limit_requests)} successful (${p.pct_requests}%)` : `${fmtNum(p.ok)} successful`, p.limit_tokens ? `${fmtNum(p.tokens)}/${fmtNum(p.limit_tokens)} tokens (${p.pct_tokens}%)` : `${fmtNum(p.tokens)} tokens`].join(' · ');
     const pace = `pace ${fmtNum(p.projected_requests)} req, ${fmtNum(p.projected_tokens)} tokens`;
     out(`  ${bold(p.name.padEnd(26))} ${lim}  ${p.at_risk ? yellow(pace + ' — may run out today') : dim(pace)}`);
     if (!p.limit_requests && !p.limit_tokens && p.limit_text) out(`  ${''.padEnd(26)} ${dim(`daily limit: ${p.limit_text}`)}`);

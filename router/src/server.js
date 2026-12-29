@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import { loadConfig, saveConfig, addKey, removeKey, providerCfg, providerKeys, providerAccountId, blockedKeys, hostOf, PATHS, STRATEGIES, cleanChains, CHAIN_NAME_RE, chainDef } from './config.js';
 import { parseProxy, proxyFor, redact } from './proxy.js';
 import { usageReport, pausedProviders } from './usage.js';
+import { validateQuotas } from './quota.js';
 import { loadCatalog, catalog, catalogStatus, routerUpdate, refreshCatalog, startCatalogRefresh, recommendScore } from './catalog.js';
 import * as st from './state.js';
 import { allTargets, listModels, recentRequests, runEmbeddings, PROFILES, cacheStats, cacheClear, probeGuests, capabilities, describeChain, toolConnected } from './router.js';
@@ -121,10 +122,13 @@ function modelsView(cfg) {
       byModel.set(id, { id, provider: t.provider.slug, provider_name: t.provider.name, model: t.model.id, name: t.model.name, key: t.model.key, quality: t.model.quality, coding: t.model.coding, ctx: c.context_length, max_output: c.max_output_tokens, tools: c.tools, vision: t.model.vision, reasoning: t.model.reasoning, guest: t.key.anonymous, status: null, health: null });
     }
     const m = byModel.get(id);
-    const why = st.unavailableReason(t.provider.slug, t.model.id, t.key.id);
+    const pause = st.unavailableInfo(t.provider.slug, t.model.id, t.key.id, t);
     const h = st.health(t.provider.slug, t.model.id, t.key.id);
-    if (!why) m.status = 'ok';
-    else if (m.status !== 'ok') m.status = why;
+    if (!pause) { m.status = 'ok'; m.pause = null; }
+    else if (m.status !== 'ok' && (!m.pause || (pause.until ?? Infinity) < (m.pause.until ?? Infinity))) {
+      m.status = pause.reason;
+      m.pause = pause;
+    }
     if (!m.health || h.uses > m.health.uses) m.health = h;
   }
   // disabled ones too, so they can be re-enabled
@@ -159,6 +163,7 @@ function settingsView(cfg) {
   return {
     strategy, strategies: STRATEGIES, sticky_minutes, max_attempts, request_timeout_s, first_token_timeout_s, strip_think_tags, fallback_to_auto, cache, ollama, mcp, log_requests, chain, aliases, profiles: profiles || {}, host, port, catalog: c,
     chains: chains || {}, chain_fallback: chain_fallback !== false, trim_tool_outputs,
+    quota_policies: cfg.quota_policies,
     proxy: cfg.proxy ? redact(cfg.proxy) : null, proxy_env: process.env.FREE_LLM_PROXY ? redact(process.env.FREE_LLM_PROXY) : null, provider_proxies: providerProxies(cfg),
   };
 }
@@ -201,7 +206,7 @@ async function admin(cfg, req, res, p, body) {
   if (p === 'status' && m === 'GET') {
     const targets = allTargets(cfg, 'chat');
     const providersWithKeys = Object.entries(cfg.providers).filter(([, v]) => v.enabled !== false && v.keys?.length).length;
-    const healthy = targets.filter((t) => !st.unavailableReason(t.provider.slug, t.model.id, t.key.id)).length;
+    const healthy = targets.filter((t) => !st.unavailableReason(t.provider.slug, t.model.id, t.key.id, t)).length;
     const u = urls(cfg);
     return sendJson(res, 200, {
       version: VERSION, uptime_s: Math.round((Date.now() - STARTED) / 1000), base_url: u.v1, root_url: u.root, api_key: cfg.api_key,
@@ -286,7 +291,9 @@ async function admin(cfg, req, res, p, body) {
   }
   if (p === 'usage' && m === 'GET') {
     const days = Number(new URL(req.url, 'http://x').searchParams.get('days') || 7);
-    return sendJson(res, 200, usageReport(st.dayRecords(Math.min(31, Math.max(1, days))), catalog()?.providers || new Map()));
+    const report = usageReport(st.dayRecords(Math.min(31, Math.max(1, days))), catalog()?.providers || new Map());
+    report.quotas = st.quotaReport([...allTargets(cfg), ...allTargets(cfg, 'embedding')]);
+    return sendJson(res, 200, report);
   }
   if (p === 'models/toggle' && m === 'POST') {
     const pc = providerCfg(cfg, body.provider);
@@ -300,11 +307,13 @@ async function admin(cfg, req, res, p, body) {
     const allowed = ['strategy', 'sticky_minutes', 'max_attempts', 'request_timeout_s', 'first_token_timeout_s', 'strip_think_tags', 'fallback_to_auto', 'log_requests', 'chain', 'aliases', 'profiles', 'host', 'port', 'chain_fallback'];
     let chains;
     try {
+      if (body.quota_policies !== undefined) validateQuotas(body.quota_policies);
       if (body.chains !== undefined) chains = cleanChains(body.chains);
       setProxies(cfg, body);
     } catch (e) { throw new HttpError(400, e.message); }
     for (const k of allowed) if (body[k] !== undefined) cfg[k] = body[k];
     if (chains) cfg.chains = chains;
+    if (body.quota_policies !== undefined) cfg.quota_policies = body.quota_policies;
     if (body.trim_tool_outputs) cfg.trim_tool_outputs = { ...cfg.trim_tool_outputs, ...body.trim_tool_outputs };
     if (body.cache) cfg.cache = { ...cfg.cache, ...body.cache };
     if (body.ollama) cfg.ollama = { ...cfg.ollama, ...body.ollama };

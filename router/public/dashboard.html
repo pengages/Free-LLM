@@ -386,7 +386,7 @@ pages.home = async () => {
     <div class="grid g4 mb">
       <div class="card kpi"><span class="ic">${I('layers')}</span><div><b>${fmt(s.models)}</b><span>${t('free models ready')}</span></div></div>
       <div class="card kpi"><span class="ic">${I('key')}</span><div><b>${fmt(s.providers_with_keys)}</b><span>${t('providers connected')}</span></div></div>
-      <div class="card kpi"><span class="ic">${I('activity')}</span><div><b>${fmt(td.requests)}</b><span>${t('requests today')}${rate != null ? ` · ${t('{n}% first try', { n: rate })}` : ''}</span></div></div>
+      <div class="card kpi"><span class="ic">${I('activity')}</span><div><b>${fmt(td.requests)}</b><span>${t('attempts today')}${rate != null ? ` · ${t('{n}% successful', { n: rate })}` : ''}</span></div></div>
       <div class="card kpi"><span class="ic">${I('coins')}</span><div><b>${fmt(td.tokens)}</b><span>${t('free tokens today')}</span></div></div>
     </div>
     <div class="grid ${doneAll ? '' : 'g32'}">
@@ -418,14 +418,14 @@ function chart(raw) {
   const bars = days.map((d, i) => {
     const h = Math.max((d.requests / max) * 92, d.requests ? 2 : 0);
     const hf = (d.fail / max) * 92;
-    return `<g><title>${esc(d.day)}: ${t('{n} requests ({f} switched)', { n: d.requests, f: d.fail })}</title>
+    return `<g><title>${esc(d.day)}: ${t('{n} attempts ({f} failed)', { n: d.requests, f: d.fail })}</title>
       <rect x="${i * w + w * 0.26}%" y="${100 - h}%" width="${w * 0.48}%" height="${h}%" rx="4" fill="var(--accent)" opacity=".9"></rect>
       ${hf ? `<rect x="${i * w + w * 0.26}%" y="${100 - hf}%" width="${w * 0.48}%" height="${hf}%" rx="4" fill="var(--warn)"></rect>` : ''}</g>`;
   }).join('');
   const wd = (k) => new Date(k + 'T12:00:00Z').toLocaleDateString(LANG, { weekday: 'short', day: 'numeric' });
   const labels = days.map((d) => `<span style="width:${w}%;text-align:center">${esc(wd(d.day))}<br><b style="color:var(--text2)">${d.requests || ''}</b></span>`).join('');
   return `<svg class="svgchart" preserveAspectRatio="none">${grid}${bars}</svg><div class="row muted xs" style="gap:0;margin-top:6px;line-height:1.4">${labels}</div>
-    <div class="legend"><span class="row" style="gap:6px"><span class="dot" style="background:var(--accent)"></span>${t('requests')}</span><span class="row" style="gap:6px"><span class="dot warn"></span>${t('switched to another provider')}</span></div>`;
+    <div class="legend"><span class="row" style="gap:6px"><span class="dot" style="background:var(--accent)"></span>${t('Successful')}</span><span class="row" style="gap:6px"><span class="dot warn"></span>${t('Failed')}</span></div>`;
 }
 
 const TRUST = () => `<div class="trust">${I('shield')}<div class="grow"><b>${t('100% local: your keys never leave this computer')}</b>
@@ -638,7 +638,7 @@ pages.models = async () => {
         <td><b>${esc(m.name)}</b><div class="muted mono xs">${esc(m.provider)}/${esc(m.model)}</div><div class="xs muted">${t('Retired: no longer free in the live catalog, so the router stopped using it.')}</div></td>
         <td>${esc(m.provider_name)}</td><td><span class="chip">${t('retired')}</span></td><td>—</td><td>—</td><td>—</td><td></td></tr>`;
       return `<tr><td><span class="dot ${ok ? 'ok' : m.disabled ? '' : 'warn'}" title="${esc(m.status)}"></span></td>
-        <td><b>${esc(m.name)}</b><div class="muted mono xs">${esc(m.provider)}/${esc(m.model)}</div>${!ok ? `<div class="xs" style="color:var(--warn)">${esc(m.status)}</div>` : ''}</td>
+        <td><b>${esc(m.name)}</b><div class="muted mono xs">${esc(m.provider)}/${esc(m.model)}</div>${!ok ? `<div class="xs" style="color:var(--warn)">${esc(m.status)}${m.pause?.until ? ' · ' + t('Next eligible') + ' ' + esc(new Date(m.pause.until).toLocaleString(LANG)) : ''}</div>` : ''}</td>
         <td>${esc(m.provider_name)}${m.guest ? ` <span class="chip ac">${t('guest')}</span>` : ''}</td>
         <td><div class="row" style="gap:6px"><div class="bar" title="${t('Quality {n}/100', { n: m.quality })}"><i style="width:${m.quality}%"></i></div>${m.tools === true ? `<span class="chip">${t('tools')}</span>` : ''}${m.vision ? `<span class="chip">${t('images')}</span>` : ''}${m.reasoning ? `<span class="chip">${t('reasoning')}</span>` : ''}</div></td>
         <td>${!m.ctx ? '—' : m.ctx >= 1e6 ? +(m.ctx / 1e6).toFixed(1) + 'M' : Math.round(m.ctx / 1000) + 'K'}</td>
@@ -657,7 +657,7 @@ pages.models = async () => {
 };
 
 // Why a provider or a model did not answer, in plain words (kinds come from the router).
-const KIND = { quota: 'daily quota used up', rate_limit: 'rate limited', key: 'key rejected', auth: 'key rejected', credits: 'out of free credits', retired: 'retired by the provider', gone: 'retired by the provider', not_found: 'model not found', server: 'server error', empty: 'empty answer', timeout: 'timed out', network: 'network error', bad_request: 'request refused', context: 'request too large', no_tools: 'no tool calling', no_vision: 'no image input', aborted: 'cancelled by the app' };
+const KIND = { quota: 'quota exhausted', entitlement: 'access restricted', rate_limit: 'rate limited', key: 'key rejected', auth: 'key rejected', credits: 'out of free credits', retired: 'retired by the provider', gone: 'retired by the provider', not_found: 'model not found', server: 'server error', empty: 'empty answer', timeout: 'timed out', network: 'network error', bad_request: 'request refused', context: 'request too large', no_tools: 'no tool calling', no_vision: 'no image input', aborted: 'cancelled by the app' };
 const kindText = (k) => (KIND[k] ? t(KIND[k]) : esc(k || ''));
 const inTime = (msLeft) => msLeft < 60e3 ? t('back in under a minute') : msLeft < 3600e3 ? t('back in {n} min', { n: Math.round(msLeft / 60e3) }) : msLeft < 48 * 3600e3 ? t('back in {n} h', { n: Math.round(msLeft / 3600e3) }) : t('back in {n} days', { n: Math.round(msLeft / 86400e3) });
 function whyLine(r) {
@@ -686,6 +686,20 @@ document.addEventListener('click', (e) => {
   try { localStorage.setItem('fllm_star', '1'); } catch {}
   b.closest('.result').remove();
 });
+function quotaTable(rows) {
+  if (!rows?.length) return '';
+  return `<div class="card tw mb"><div class="ch"><h2>${t('Quota status')}</h2></div>
+    <table><thead><tr><th>${t('Provider')}</th><th>${t('Scope')}</th><th>${t('Allowance')}</th><th>${t('Status')}</th><th>${t('Next eligible')}</th></tr></thead><tbody>
+    ${rows.map((q) => {
+      const available = q.status === 'available';
+      const when = available ? t('Now') : q.until ? new Date(q.until).toLocaleString(LANG) : q.status === 'pending' ? '—' : t('No automatic reset');
+      const unit = [q.period, q.window_seconds && q.window_seconds + 's', q.metric].filter(Boolean).join(' ');
+      const amount = q.limit ? q.used.toLocaleString(LANG, { maximumFractionDigits: 8 }) + ' / ' + q.limit.toLocaleString(LANG, { maximumFractionDigits: 8 }) : '—';
+      return `<tr><td><b>${esc(q.provider)}</b></td><td>${esc(q.scope)}<div class="muted mono xs">${esc(q.subject || '')}</div></td>
+        <td>${esc(amount)}<div class="muted xs">${esc(unit)}</div></td>
+        <td><span class="chip ${available ? 'ac' : 'warn'}">${esc(q.status)}</span><div class="muted xs">${esc(q.reason || '')}</div></td><td>${esc(when)}</td></tr>`;
+    }).join('')}</tbody></table></div>`;
+}
 pages.activity = async () => {
   const [{ requests }, stats, usage, act] = await Promise.all([api('/admin/api/logs?n=150'), api('/admin/api/stats?days=7'), api('/admin/api/usage?days=7'), api('/admin/api/activity')]);
   const today = act.today;
@@ -703,10 +717,11 @@ pages.activity = async () => {
     ${header(t('Activity'), t('Live log of the last requests, refreshed every 5 seconds. “Switches” counts the times the router silently moved to another free model for you.'), `${trimToday ? `<span class="chip ac" title="${t('Long tool outputs from coding agents are shortened before they reach a free model (Settings).')}">${t('{kb} KB of tool output trimmed today', { kb: kb(trimToday) })}</span>` : ''}<span class="live"><span class="pulse"></span>${t('Live')}</span>`)}
     <div class="grid ${kpis.length === 3 ? 'g3' : ''} mb">${kpis.join('')}</div>
     ${starNudge(today)}
-    <div class="card tw mb"><div class="ch"><div><h2>${t('Usage today vs free daily limits')}</h2><p>${t('Limits come from the free-llm.com catalog and are estimates. “Pace” is where you will be at midnight UTC at the current rate.')}</p></div></div><table><thead><tr><th>${t('Provider')}</th><th>${t('Requests')}</th><th>${t('Tokens')}</th><th>${t('Daily limit')}</th><th>${t('Pace')}</th></tr></thead><tbody>
+    ${quotaTable(usage.quotas)}
+    <div class="card tw mb"><div class="ch"><div><h2>${t('Usage today vs free daily limits')}</h2><p>${t('Limits come from the free-llm.com catalog and are estimates. “Pace” is where you will be at midnight UTC at the current rate.')}</p></div></div><table><thead><tr><th>${t('Provider')}</th><th>${t('Attempts')}</th><th>${t('Successful')}</th><th>${t('Failed')}</th><th>${t('Tokens')}</th><th>${t('Daily limit')}</th><th>${t('Pace')}</th></tr></thead><tbody>
       ${usage.today.providers.map((p) => {
         const share = Math.max(p.pct_requests || 0, p.pct_tokens || 0);
-        return `<tr><td><b>${esc(p.name)}</b><div class="muted xs">${t('{n} models', { n: p.models })}</div></td><td>${fmt(p.requests)}${p.pct_requests != null ? ` <span class="muted xs">(${p.pct_requests}%)</span>` : ''}</td><td>${big(p.tokens)}${p.pct_tokens != null ? ` <span class="muted xs">(${p.pct_tokens}%)</span>` : ''}</td>
+        return `<tr><td><b>${esc(p.name)}</b><div class="muted xs">${t('{n} models', { n: p.models })}</div></td><td>${fmt(p.requests)}</td><td>${fmt(p.ok)}${p.pct_requests != null ? ` <span class="muted xs">(${p.pct_requests}%)</span>` : ''}</td><td>${fmt(p.fail)}</td><td>${big(p.tokens)}${p.pct_tokens != null ? ` <span class="muted xs">(${p.pct_tokens}%)</span>` : ''}</td>
           <td>${p.limit_requests || p.limit_tokens ? `<div class="row" style="gap:7px;flex-wrap:nowrap"><div class="bar"><i style="width:${Math.min(100, share)}%"></i></div><span class="xs">${[p.limit_requests ? t('{n} requests', { n: fmt(p.limit_requests) }) : '', p.limit_tokens ? t('{n} tokens', { n: big(p.limit_tokens) }) : ''].filter(Boolean).join(' · ')}</span></div>` : `<span class="muted xs">${esc((p.limit_text || '—').slice(0, 70))}</span>`}</td>
           <td>${p.at_risk ? `<span class="chip warn" title="${t('At this pace this free tier may run out before midnight UTC; the router will then use other providers.')}">${t('may run out')}</span>` : `<span class="muted xs">${fmt(p.projected_requests)} · ${big(p.projected_tokens)}</span>`}</td></tr>`;
       }).join('')}

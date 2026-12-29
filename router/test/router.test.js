@@ -10,6 +10,9 @@ const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'free-llm-test-'));
 process.env.FREE_LLM_HOME = HOME;
 process.env.FREE_LLM_NO_ENV_IMPORT = '1';
 process.env.HOME = HOME; // setup tests write agent configs here
+process.env.USERPROFILE = HOME; // os.homedir() on Windows
+process.env.CODEX_HOME = path.join(HOME, '.codex');
+process.env.XDG_CONFIG_HOME = path.join(HOME, '.config');
 
 let mock;
 let base;
@@ -129,6 +132,8 @@ test('retries the same provider in strict mode after a 400 on optional params', 
   await settings({ chain: ['alpha/strict-model', 'beta/ok-model'] });
   const r = await post('/v1/chat/completions', { model: 'auto', stream: true, messages: [{ role: 'user', content: 'x' }] });
   assert.match(r.text, /strict ok/);
+  const row = (await getJson('/admin/api/usage')).today.models.find((m) => m.model === 'strict-model');
+  assert.deepEqual([row.requests, row.ok, row.fail], [2, 1, 1]);
 });
 
 test('handles providers that answer JSON to a stream request', async () => {
@@ -669,4 +674,63 @@ test('cli: chain add/list/rm, models --ready, usage --json', async () => {
   assert.ok(JSON.parse(ready.stdout).data.every((m) => m.ready !== false));
   const bad = await run(['chain', 'add', 'only-name']);
   assert.equal(bad.status, 1);
+});
+
+test('strict chains skip exhausted routes, never spill, and restore priority at the reset', async () => {
+  const realNow = Date.now;
+  let now = Date.UTC(2030, 0, 1, 6, 59);
+  Date.now = () => now;
+  const send = () => post('/v1/chat/completions', { model: 'chain:ordered', messages: [{ role: 'user', content: 'same conversation' }] });
+  const quota_policies = {
+    alpha: [{ scope: 'provider', metric: 'requests', period: 'daily', reset_utc: '07:00', limit: 1 }],
+    beta: [{ scope: 'account', metric: 'tokens', period: 'rolling', window_seconds: 300, limit: 18 }],
+  };
+  try {
+    await post('/admin/api/reset-cooldowns', {});
+    const chains = { ordered: { models: ['alpha/ok-model', 'beta/ok-model'], fallback: false } };
+    assert.equal((await settings({ chains, quota_policies, sticky_minutes: 10, cache: { enabled: false } })).status, 200);
+    assert.equal((await settings({ quota_policies: { beta: [{ limit: -1 }] } })).status, 400);
+    assert.deepEqual((await getJson('/admin/api/settings')).quota_policies, quota_policies);
+    assert.equal((await post('/v1/embeddings', { model: 'chain:ordered', input: 'x' })).status, 503);
+    assert.equal((await send()).json.model, 'alpha/ok-model');
+    assert.equal((await send()).json.model, 'beta/ok-model');
+    const calls = mock.calls.length;
+    assert.equal((await send()).status, 503);
+    assert.equal((await post('/v1/embeddings', { model: 'beta/emb-model', input: 'x' })).status, 503);
+    assert.equal(mock.calls.length, calls);
+    assert.ok(!(await getJson('/v1/models?ready=1')).data.some((m) => m.id === 'chain:ordered'));
+    const { quotas } = await getJson('/admin/api/usage');
+    const a = quotas.find((q) => q.provider === 'alpha' && q.scope === 'provider');
+    assert.equal(a.status, 'exhausted');
+    assert.equal(a.until, now + 60000);
+    assert.match(a.reason, /requests/);
+    assert.equal(quotas.find((q) => q.provider === 'beta').used, 18);
+    now += 60000;
+    assert.equal((await send()).json.model, 'alpha/ok-model');
+  } finally {
+    Date.now = realNow;
+    await settings({ quota_policies: {}, sticky_minutes: 0 });
+  }
+});
+
+test('a provider quota response suppresses sibling models in the already ordered chain', async () => {
+  const realNow = Date.now;
+  Date.now = () => Date.UTC(2031, 0, 1);
+  try {
+    const chains = { scoped: { models: ['alpha/quota-model', 'alpha/ok-model', 'beta/ok-model'], fallback: false } };
+    const quota_policies = { alpha: [{ scope: 'provider', metric: 'requests', period: 'daily', limit: 100 }] };
+    await settings({ chains, quota_policies });
+    const start = mock.calls.length;
+    for (let i = 0; i < 2; i++) {
+      const r = await post('/v1/chat/completions', { model: 'chain:scoped', messages: [{ role: 'user', content: 'hi' }] });
+      assert.equal(r.json.model, 'beta/ok-model');
+    }
+    assert.deepEqual(mock.calls.slice(start).map((c) => c.body.model), ['quota-model', 'ok-model', 'ok-model']);
+    const row = (await getJson('/admin/api/usage')).quotas.find((q) => q.provider === 'alpha');
+    assert.equal(row.used, 0);
+    assert.match(row.reason, /provider reported/);
+  } finally {
+    Date.now = realNow;
+    await settings({ quota_policies: {} });
+  }
 });

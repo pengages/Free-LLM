@@ -2,12 +2,14 @@
 // learned limits and stats survive restarts.
 import fs from 'node:fs';
 import { PATHS } from './config.js';
-import { now, dayKey, msUntilUtcMidnight } from './util.js';
+import { now, dayKey, parseDuration } from './util.js';
+import { charge, exhaust, pruneQuotas, quotaRules, quotaStatus } from './quota.js';
 
 const EWMA = 0.3;
 const MAX_DAYS = 31;
 
 const S = {
+  quotas: {},
   targets: {}, // "prov|model|key" → health
   models: {}, // "prov|model" → learned facts (dead, no_tools, max_tokens, ctx)
   keys: {}, // "prov|key" → { invalid_until, rl: {remaining_requests, reset_at, ...} }
@@ -26,19 +28,21 @@ export function loadState() {
     S.retired = { ...(d.retired || {}), ...pending };
   } catch { /* fresh start */ }
   pruneRetired();
+  pruneQuotas(S.quotas, now());
   const keep = Object.keys(S.days).sort().slice(-MAX_DAYS);
   for (const k of Object.keys(S.days)) if (!keep.includes(k)) delete S.days[k];
 }
 
 export function saveState() {
   if (!dirty) return;
-  dirty = false;
   const t = now();
+  pruneQuotas(S.quotas, t);
   for (const [k, v] of Object.entries(S.sticky)) if (v.until < t) delete S.sticky[k];
   try {
     fs.writeFileSync(PATHS.state + '.tmp', JSON.stringify(S));
     fs.renameSync(PATHS.state + '.tmp', PATHS.state);
-  } catch { /* disk full etc. — not fatal */ }
+    dirty = false;
+  } catch { /* Keep dirty so the next autosave retries a transient failure. */ }
 }
 
 export function startStateAutosave() {
@@ -165,6 +169,44 @@ export function dayRecords(days = 7) {
 
 // ---------- queries used by the router ----------
 
+// In-flight requests reserve the last request/credit without persisting a
+// charge. A failure or a closed stream releases it in the caller's finally.
+const pending = new Map();
+export function reserveQuota(rules) {
+  const ids = rules.filter((q) => q.limit && q.metric !== 'tokens').map((q) => q.id);
+  for (const id of ids) pending.set(id, (pending.get(id) || 0) + 1);
+  return () => {
+    for (const id of ids.splice(0)) {
+      const left = pending.get(id) - 1;
+      if (left) pending.set(id, left);
+      else pending.delete(id);
+    }
+  };
+}
+
+export function quotaReport(targets) {
+  const t = now();
+  const rows = new Map();
+  for (const target of targets) {
+    for (const q of target.rules) {
+      if (!rows.has(q.id)) rows.set(q.id, quotaStatus(S.quotas, q, t, pending.get(q.id)));
+    }
+  }
+  return [...rows.values()].filter(Boolean);
+}
+
+export function quotaPause(rules, t = now()) {
+  let pause = null;
+  for (const q of rules) {
+    const row = quotaStatus(S.quotas, q, t, pending.get(q.id));
+    if (!row?.kind) continue;
+    if (!pause || (row.until ?? Infinity) > (pause.until ?? Infinity)) {
+      pause = { kind: row.kind, scope: row.scope, until: row.until, reason: `cooling down (${row.kind}: ${row.reason})` };
+    }
+  }
+  return pause;
+}
+
 /** Why a target can't be used right now (null = available). */
 export function unavailableReason(p, m, k, needs = {}) {
   return unavailableInfo(p, m, k, needs)?.reason ?? null;
@@ -177,9 +219,18 @@ export function unavailableReason(p, m, k, needs = {}) {
  */
 export function unavailableInfo(p, m, k, needs = {}) {
   const t = now();
+  const pause = quotaPause(needs.rules || quotaRules(p, m, { id: k }), t);
+  const healthPause = healthBlock(p, m, k, needs, t);
+  if (!healthPause || (pause && (pause.until ?? Infinity) >= healthPause.until)) return pause;
+  return healthPause;
+}
+
+function healthBlock(p, m, k, needs, t) {
   const kf = S.keys[kk(p, k)];
   if (kf?.invalid_until > t) return { reason: `key rejected (${kf.invalid_reason || 'unauthorized'})`, kind: kf.invalid_reason === 'out of free credits' ? 'credits' : 'key', until: kf.invalid_until };
-  if (kf?.rl?.reset_at > t && kf.rl.remaining_requests === 0) return { reason: 'rate limit reached', kind: 'rate_limit', until: kf.rl.reset_at };
+  const rl = kf?.rl;
+  const until = Math.max(rl?.remaining_requests === 0 ? rl.reset_at : 0, rl?.remaining_tokens === 0 ? rl.tokens_reset_at || 0 : 0);
+  if (until > t) return { reason: 'rate limit reached', kind: 'rate_limit', until };
   const mf = S.models[mk(p, m)];
   if (mf?.dead_until > t) return { reason: mf.dead_reason || 'model unavailable', kind: /retired/.test(mf.dead_reason || '') ? 'retired' : 'not_found', until: mf.dead_until };
   if (needs.tools && mf?.no_tools_until > t) return { reason: 'no tool calling', kind: 'no_tools', until: mf.no_tools_until };
@@ -198,7 +249,7 @@ export function health(p, m, k) {
 }
 
 export function usageToday(p, m) {
-  return today().by_model[`${p}/${m}`]?.requests || 0;
+  return today().by_model[`${p}/${m}`]?.ok || 0;
 }
 
 export function learnedMaxTokens(p, m) {
@@ -211,7 +262,7 @@ export function learnedContext(p, m) {
 
 // ---------- recording outcomes ----------
 
-export function recordSuccess(p, m, k, { latency, ttft, tokensIn = 0, tokensOut = 0 }) {
+export function recordSuccess(p, m, k, { latency, ttft, tokensIn = 0, tokensOut = 0, rules = [] }) {
   dirty = true;
   const tg = target(p, m, k);
   tg.ok++;
@@ -229,6 +280,14 @@ export function recordSuccess(p, m, k, { latency, ttft, tokensIn = 0, tokensOut 
   const mf = S.models[mk(p, m)];
   if (mf?.dead_until) delete mf.dead_until;
   bumpDay(p, m, true, tokensIn, tokensOut, latency);
+  charge(S.quotas, rules, tokensIn + tokensOut, now());
+}
+
+// A repair retry counts as an upstream failure, without penalizing the
+// target's health. Client cancellation also has no bearing on reliability.
+export function recordRetry(p, m, kind) {
+  bumpDay(p, m, false, 0, 0, null, kind);
+  dirty = true;
 }
 
 const CAP_DAYS = 7; // a learned request-size ceiling is re-tested after this (keys get upgraded)
@@ -244,11 +303,11 @@ export function promptCap(p, m, k) {
 }
 
 /**
- * kind: 'rate_limit' | 'quota' | 'auth' | 'credits' | 'not_found' | 'gone' | 'server' | 'network' |
+ * kind: 'rate_limit' | 'quota' | 'auth' | 'credits' | 'entitlement' | 'not_found' | 'gone' | 'server' | 'network' |
  *       'timeout' | 'bad_request' | 'no_tools' | 'no_vision' | 'context' | 'empty'
  * For 'context', promptCap is the largest prompt (estimated tokens) worth sending again.
  */
-export function recordFailure(p, m, k, kind, { message = '', retryAfterMs = null, maxTokens = null, ctx = null, promptCap: cap = null } = {}) {
+export function recordFailure(p, m, k, kind, { message = '', retryAfterMs = null, maxTokens = null, ctx = null, promptCap: cap = null, rules, period, metric } = {}) {
   dirty = true;
   const t = now();
   const tg = target(p, m, k);
@@ -264,17 +323,16 @@ export function recordFailure(p, m, k, kind, { message = '', retryAfterMs = null
     case 'rate_limit':
       tg.cooldown_until = t + (retryAfterMs ?? backoff(20e3, 15 * 60e3));
       break;
-    case 'quota': // daily/monthly allowance used up
-      // Trust the provider's own "retry after" when it gives one; otherwise assume a daily reset.
-      tg.cooldown_until = t + (retryAfterMs != null ? Math.max(retryAfterMs, 30e3) : Math.max(Math.min(msUntilUtcMidnight(), 12 * 3600e3), 30 * 60e3));
+    case 'quota':
+    case 'credits':
+      exhaust(S.quotas, rules || quotaRules(p, m, { id: k }), kind, { retryAfterMs, period, metric }, t);
+      break;
+    case 'entitlement':
+      tg.cooldown_until = t + (retryAfterMs ?? 24 * 3600e3);
       break;
     case 'auth':
       kf.invalid_until = t + 6 * 3600e3;
       kf.invalid_reason = message ? String(message).slice(0, 120) : 'unauthorized';
-      break;
-    case 'credits':
-      kf.invalid_until = t + 24 * 3600e3;
-      kf.invalid_reason = 'out of free credits';
       break;
     case 'not_found':
       mf.dead_until = t + 6 * 3600e3;
@@ -322,25 +380,18 @@ export function recordFailure(p, m, k, kind, { message = '', retryAfterMs = null
 export function recordRateHeaders(p, k, headers) {
   const get = (n) => headers.get(n);
   const rem = get('x-ratelimit-remaining-requests') ?? get('x-ratelimit-remaining') ?? get('ratelimit-remaining');
-  if (rem == null) return;
+  const tokens = get('x-ratelimit-remaining-tokens');
+  if (rem == null && tokens == null) return;
   const reset = get('x-ratelimit-reset-requests') ?? get('x-ratelimit-reset') ?? get('ratelimit-reset');
   const kf = keyFacts(p, k);
-  let resetMs = null;
-  if (reset != null) {
-    const r = String(reset);
-    if (/^\d{10,13}$/.test(r)) resetMs = Number(r.length === 10 ? r + '000' : r) - now();
-    else if (/^\d+(\.\d+)?$/.test(r)) resetMs = parseFloat(r) * 1000;
-    else {
-      const m = r.match(/(\d+(?:\.\d+)?)(ms|h|m|s)/g);
-      if (m) resetMs = m.reduce((a, x) => { const n = parseFloat(x); return a + (x.endsWith('ms') ? n : x.endsWith('h') ? n * 3600e3 : x.endsWith('m') ? n * 60e3 : n * 1e3); }, 0);
-    }
-  }
+  const t = now();
   kf.rl = {
-    remaining_requests: Number(rem),
+    remaining_requests: rem == null ? kf.rl?.remaining_requests ?? null : Number(rem),
     limit_requests: Number(get('x-ratelimit-limit-requests') ?? get('x-ratelimit-limit') ?? NaN) || null,
-    remaining_tokens: Number(get('x-ratelimit-remaining-tokens') ?? NaN) || null,
-    reset_at: now() + (resetMs ?? 60e3),
-    seen_at: now(),
+    remaining_tokens: tokens == null ? kf.rl?.remaining_tokens ?? null : Number(tokens),
+    reset_at: rem == null ? kf.rl?.reset_at ?? 0 : t + (parseDuration(reset) ?? 60e3),
+    tokens_reset_at: tokens == null ? kf.rl?.tokens_reset_at ?? 0 : t + (parseDuration(get('x-ratelimit-reset-tokens') ?? reset) ?? 60e3),
+    seen_at: t,
   };
   dirty = true;
 }
@@ -361,7 +412,7 @@ export function clearKeyState(p, k) {
 
 export function resetCooldowns() {
   for (const t of Object.values(S.targets)) { t.cooldown_until = 0; t.streak = 0; delete t.prompt_cap; delete t.cap_until; }
-  for (const k of Object.values(S.keys)) { delete k.invalid_until; if (k.rl) k.rl.remaining_requests = null; }
+  for (const k of Object.values(S.keys)) { delete k.invalid_until; if (k.rl) k.rl.remaining_requests = k.rl.remaining_tokens = null; }
   for (const m of Object.values(S.models)) { delete m.dead_until; delete m.no_tools_until; delete m.no_vision_until; }
   dirty = true;
 }
@@ -380,7 +431,7 @@ function bumpDay(p, m, ok, tin, tout, latency, errKind) {
   bm.tokens_out += tout;
   if (latency != null) { bm.lat.push(Math.round(latency)); if (bm.lat.length > 200) bm.lat.shift(); }
   if (errKind) bm.errors[errKind] = (bm.errors[errKind] || 0) + 1;
-  const bp = (d.by_provider[p] ||= { requests: 0, ok: 0, fail: 0, tokens: 0 });
+  const bp = ((d.by_provider ||= {})[p] ||= { requests: 0, ok: 0, fail: 0, tokens: 0 });
   bp.requests++;
   ok ? bp.ok++ : bp.fail++;
   bp.tokens += tin + tout;

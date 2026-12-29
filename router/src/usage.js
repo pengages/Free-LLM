@@ -65,7 +65,7 @@ export function usageReport(records, providers = new Map(), { now = Date.now() }
     const p = prov(a.provider);
     const lim = parseDailyLimit(p?.dailyLimit);
     const tokens = a.tokens_in + a.tokens_out;
-    const projReq = Math.round(a.requests / fraction);
+    const projReq = Math.round(a.ok / fraction);
     const projTok = Math.round(tokens / fraction);
     return {
       ...a,
@@ -74,7 +74,7 @@ export function usageReport(records, providers = new Map(), { now = Date.now() }
       limit_text: p?.dailyLimit || null,
       limit_requests: lim.requests,
       limit_tokens: lim.tokens,
-      pct_requests: pct(a.requests, lim.requests),
+      pct_requests: pct(a.ok, lim.requests),
       pct_tokens: pct(tokens, lim.tokens),
       projected_requests: projReq,
       projected_tokens: projTok,
@@ -83,7 +83,8 @@ export function usageReport(records, providers = new Map(), { now = Date.now() }
     };
   }).sort((x, y) => y.tokens - x.tokens || y.requests - x.requests);
 
-  const totals = days.reduce((t, d) => ({ requests: t.requests + d.requests, tokens_in: t.tokens_in + d.tokens_in, tokens_out: t.tokens_out + d.tokens_out, trim_saved_bytes: t.trim_saved_bytes + d.trim_saved_bytes }), { requests: 0, tokens_in: 0, tokens_out: 0, trim_saved_bytes: 0 });
+  const totals = { requests: 0, ok: 0, fail: 0, tokens_in: 0, tokens_out: 0, trim_saved_bytes: 0 };
+  for (const day of days) for (const field of Object.keys(totals)) totals[field] += day[field];
   return {
     days,
     rows,
@@ -94,7 +95,7 @@ export function usageReport(records, providers = new Map(), { now = Date.now() }
 
 /**
  * Providers that cannot answer right now: every one of their routes (model × key)
- * is paused. `targets` are the router's targets, `info(slug, modelId, keyId)` is
+ * is paused. `targets` are the router's targets, `info(slug, modelId, keyId, target)` is
  * state.unavailableInfo. Returns [{ slug, name, kind, reason, until, routes }],
  * soonest back first; `until` is when the first route comes back. Providers with
  * only some routes paused are not listed: they still answer.
@@ -104,7 +105,7 @@ export function pausedProviders(targets, info) {
   for (const t of targets) {
     const g = by.get(t.provider.slug) || { slug: t.provider.slug, name: t.provider.name, routes: 0, paused: [] };
     g.routes++;
-    const i = info(t.provider.slug, t.model.id, t.key.id);
+    const i = info(t.provider.slug, t.model.id, t.key.id, t);
     if (i) g.paused.push(i);
     by.set(t.provider.slug, g);
   }
