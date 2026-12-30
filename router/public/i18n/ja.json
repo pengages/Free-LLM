@@ -335,5 +335,13 @@
   "Next eligible": "次回利用可能日時",
   "Now": "今すぐ",
   "No automatic reset": "自動リセットなし",
-  "Attempts": "試行回数"
+  "Attempts": "試行回数",
+  "Provider reported {n}": "プロバイダー報告 {n}",
+  "Estimated {n}": "推定 {n}",
+  "Legacy total {n}": "旧データ合計 {n}",
+  "Reserved {n}": "予約済み {n}",
+  "Last replenishment {date}": "前回の補充 {date}",
+  "Restore credits": "クレジットを復元",
+  "Has the provider fully restored these credits? This records an adjustment for {entry} only.": "プロバイダーがクレジットを全額補充しましたか？ {entry} のみ調整を記録します。",
+  "Credit adjustment recorded": "クレジットの調整を記録しました"
 }

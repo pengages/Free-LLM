@@ -335,5 +335,13 @@
   "Next eligible": "다음 사용 가능 시간",
   "Now": "지금",
   "No automatic reset": "자동 초기화 없음",
-  "Attempts": "시도"
+  "Attempts": "시도",
+  "Provider reported {n}": "공급자 보고 {n}",
+  "Estimated {n}": "추정 {n}",
+  "Legacy total {n}": "이전 합계 {n}",
+  "Reserved {n}": "예약 {n}",
+  "Last replenishment {date}": "최근 충전 {date}",
+  "Restore credits": "크레딧 복원",
+  "Has the provider fully restored these credits? This records an adjustment for {entry} only.": "공급자가 크레딧을 전액 충전했나요? {entry} 항목에만 조정을 기록합니다.",
+  "Credit adjustment recorded": "크레딧 조정을 기록했습니다"
 }

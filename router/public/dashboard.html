@@ -690,15 +690,33 @@ function quotaTable(rows) {
   if (!rows?.length) return '';
   return `<div class="card tw mb"><div class="ch"><h2>${t('Quota status')}</h2></div>
     <table><thead><tr><th>${t('Provider')}</th><th>${t('Scope')}</th><th>${t('Allowance')}</th><th>${t('Status')}</th><th>${t('Next eligible')}</th></tr></thead><tbody>
-    ${rows.map((q) => {
+    ${rows.map((q, i) => {
       const available = q.status === 'available';
       const when = available ? t('Now') : q.until ? new Date(q.until).toLocaleString(LANG) : q.status === 'pending' ? '—' : t('No automatic reset');
       const unit = [q.period, q.window_seconds && q.window_seconds + 's', q.metric].filter(Boolean).join(' ');
       const amount = q.limit ? q.used.toLocaleString(LANG, { maximumFractionDigits: 8 }) + ' / ' + q.limit.toLocaleString(LANG, { maximumFractionDigits: 8 }) : '—';
+      const sources = q.metric === 'tokens' && q.limit ? [
+        t('Provider reported {n}', { n: fmt(q.reported) }), t('Estimated {n}', { n: fmt(q.estimated) }),
+        q.unattributed && t('Legacy total {n}', { n: fmt(q.unattributed) }),
+      ].filter(Boolean) : [];
+      if (q.reserved || sources.length) sources.push(t('Reserved {n}', { n: q.reserved }));
+      const adjusted = q.adjustments?.at(-1);
+      const history = adjusted ? t('Last replenishment {date}', { date: new Date(adjusted.at).toLocaleString(LANG) }) : '';
       return `<tr><td><b>${esc(q.provider)}</b></td><td>${esc(q.scope)}<div class="muted mono xs">${esc(q.subject || '')}</div></td>
-        <td>${esc(amount)}<div class="muted xs">${esc(unit)}</div></td>
-        <td><span class="chip ${available ? 'ac' : 'warn'}">${esc(q.status)}</span><div class="muted xs">${esc(q.reason || '')}</div></td><td>${esc(when)}</td></tr>`;
+        <td>${esc(amount)}<div class="muted xs">${esc(unit)}</div><div class="muted xs">${esc(sources.join(' · '))}</div><div class="muted xs">${esc(history)}</div></td>
+        <td><span class="chip ${available ? 'ac' : 'warn'}">${esc(q.status)}</span><div class="muted xs">${esc(q.reason || '')}</div></td>
+        <td>${esc(when)}${q.version ? `<div><button class="btn s" data-replenish="${i}">${t('Restore credits')}</button></div>` : ''}</td></tr>`;
     }).join('')}</tbody></table></div>`;
+}
+
+async function restoreCredits(q) {
+  const entry = [q.provider, q.scope, q.subject, q.limit].filter(Boolean).join(' · ');
+  if (!confirm(t('Has the provider fully restored these credits? This records an adjustment for {entry} only.', { entry }))) return;
+  try {
+    await api('/admin/api/quotas/replenish', { method: 'POST', body: { id: q.id, version: q.version, confirm: true } });
+    toast(t('Credit adjustment recorded'));
+    if (location.hash === '#activity') await pages.activity();
+  } catch (e) { toast(e.message); }
 }
 pages.activity = async () => {
   const [{ requests }, stats, usage, act] = await Promise.all([api('/admin/api/logs?n=150'), api('/admin/api/stats?days=7'), api('/admin/api/usage?days=7'), api('/admin/api/activity')]);
@@ -738,6 +756,9 @@ pages.activity = async () => {
           <td>${ms(r.ms)}</td><td>${fmt((r.tokens_in || 0) + (r.tokens_out || 0))}${r.trim_saved_bytes ? `<div class="muted xs" title="${t('Long tool outputs from coding agents are shortened before they reach a free model (Settings).')}">${t('−{kb} KB trimmed', { kb: kb(r.trim_saved_bytes) })}</div>` : ''}</td></tr>`;
       }).join('')}
     </tbody></table>${requests.length ? '' : `<div class="empty">${I('activity')}<div>${t('No requests yet.')}</div></div>`}</div>`;
+  document.querySelectorAll('[data-replenish]').forEach((button) => {
+    button.onclick = () => restoreCredits(usage.quotas[button.dataset.replenish]);
+  });
   clearInterval(timer);
   timer = setInterval(() => { if (location.hash === '#activity' && !document.hidden) pages.activity(); }, 5000);
 };

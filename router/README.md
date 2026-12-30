@@ -221,10 +221,35 @@ Add `quota_policies` to `~/.free-llm/config.json` and restart, or send the same 
 
 - **Scope** determines what shares a counter. `provider` covers all keys and models. `account` uses the provider account ID when required, otherwise each saved key has its own allowance. Set the same nonsecret `quota_group` on multiple entries in `providers.<slug>.keys` to group them. `model` pools keys for one model ID. Omit `model` to give each model its own counter.
 - **Periods** reset at midnight UTC by default. Set `reset_utc` in 24-hour UTC and `reset_day` from 0 (Sunday) to 6 (Saturday), default Monday. Rolling token samples expire individually after `window_seconds`. Lifetime allowances never reset on a timer. Credits cost one per successful call unless you set a fixed `credits_per_request`.
-- **Counting** starts when a policy is enabled. Counters persist in `state.json` across restarts and changes to the limit. Token usage includes input and output, with estimates when usage is missing. In-flight calls reserve requests and fixed credits. Final token counts arrive at completion, so one large answer or concurrent answers can exceed a token ceiling.
-- **Provider errors** can pause a route earlier. The router prefers a matching model-specific policy, then the first matching policy in configuration order. A provider retry time takes priority for renewable allowances. With no match, reported quotas pause that model until midnight UTC (Monday for weekly limits), and exhausted credits pause the account indefinitely. Temporary throttling, access restrictions, retired models and server errors use separate health checks. Clearing cooldowns leaves quota counters and reported exhaustion intact.
+- **Reservations** cover all applicable policies together. Before chat dispatch, the router adds 25% to its input estimate and reserves the effective output maximum. An explicit maximum that cannot fit skips that route. With no maximum specified, a token-limited route caps output at the smallest of the remaining space, known model limits and 4,096 tokens. Embeddings reserve input only. Requests and fixed credits are also held. Failure, timeout, cancellation and interrupted streams release the hold.
+- **Settlement** uses the provider’s token total or input and output counts. When a count is missing, the quota ledger keeps the larger of that component’s reservation and its observed estimate. The client receives an estimate based on the answer. A total-only report gives a known total with an estimated split. **Activity** separates in-flight `reserved` from settled `used`, which includes `reported`, `estimated` and `unattributed` (older records). The router retains Phase 1 counters and rolling samples without assuming their source.
+- **Overlapping limits** are checked independently. Window duration, metric, scope and matching token-limit headers help identify the exhausted policy. An absolute provider reset timestamp takes priority over a retry duration for a renewable allowance. A countdown alone does not identify a window. Ambiguous reports pause the common scope, or the model when scopes differ, until the provider reset or earliest plausible policy reset. This hold leaves the individual counters intact. Other exhausted policies continue to block the route. Unmatched daily and weekly reports default to midnight UTC and Monday midnight UTC respectively. An unmatched rolling report uses its stated window or five minutes when no duration is known.
+
+Reservations coordinate calls within one running router. Use one process per state directory. The router cannot guarantee exact provider billing. Tokenization, hidden reasoning, usage elsewhere, provider charges on failed calls and usage since the last autosave can differ from its ledger. A provider report above the reservation is recorded in full. Settled counters persist in `state.json`. In-flight reservations expire with the process.
 
 **Activity → Quota status** and `GET /admin/api/usage` show the affected scope, usage, reason and next eligible time. API timestamps use Unix milliseconds. Named chains skip unavailable entries in order and retry the first eligible entry on the next request. A strict chain (`fallback: false`) returns 503 when no entry can answer.
+
+### Restoring replenished promotional credits
+
+Only after the provider confirms a full refill, choose **Restore credits** on the exhausted lifetime credit row and confirm the provider and scope. This restores that one local allowance to its configured limit, or clears that specific provider-reported credit block when no limit is configured. It cannot add provider credits. Clearing cooldowns and restarting never refill promotional credits.
+
+The authenticated endpoint `POST /admin/api/quotas/replenish` accepts `{"id":"…","version":"…","confirm":true}` from the current quota row. An outdated confirmation or an active reservation returns 409. Each adjustment records its timestamp, previous usage, limit and prior provider block in the row’s `adjustments` history. The server saves it before acknowledging the operation.
+
+### Isolated acceptance check
+
+From the repository root, run `npm test`. For a manual check, use a new PowerShell session and a fresh directory name. The fixture creates the directory and refuses an existing one.
+
+```powershell
+$env:FREE_LLM_HOME = Join-Path $env:TEMP ("free-llm-quota-" + [guid]::NewGuid())
+node .\router\test\quota-sandbox.js
+```
+
+Open [Activity on port 4001](http://127.0.0.1:4001/#activity). The fixture uses synthetic keys, a local mock catalog and loopback-only providers. It disables environment key imports and leaves the installed router on port 4000 alone. Use the dashboard’s test key with `http://127.0.0.1:4001/v1/chat/completions` and a short prompt. Set `max_tokens` to 20.
+
+1. Send `chain:ordered` and verify that `primary/ok-model` answers. The same 18 reported tokens count against all three primary policies.
+2. Send `chain:window`. The mock returns a five-hour quota error with a 60-second retry. Verify that `backup/ok-model` answers and only the rolling policy is paused. Retry `chain:ordered` before and after the minute to verify priority restoration.
+3. Send `chain:promo` twice. Verify the first response comes from the trial and the second from the backup. Cancel **Restore credits** and check that the trial remains blocked. Confirm the mock refill, verify the adjustment and retry the chain.
+4. Stop the fixture with Ctrl+C and close that PowerShell session. Use a new directory for the next manual run. The automated tests cover restart and migration.
 
 ---
 

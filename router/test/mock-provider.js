@@ -42,6 +42,16 @@ export function startMock(catalog) {
     const m = body.model;
     const usage = { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 };
     switch (m) {
+      case 'window-model':
+        res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '60' });
+        res.end(JSON.stringify({ error: { message: 'Rolling five-hour token quota exhausted' } }));
+        return;
+      case 'timeout-model':
+        res.writeHead(408);
+        res.end('Request timed out');
+        return;
+      case 'broken-model':
+        return sse(res, [delta({ content: 'partial' }), { error: { code: 503, message: 'stream interrupted' } }]);
       case 'rl-model':
         res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '30' });
         res.end(JSON.stringify({ error: { message: 'Rate limit reached for requests per minute' } }));

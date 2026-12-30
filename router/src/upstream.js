@@ -2,6 +2,7 @@
 // and error classification (which decides whether we fail over).
 import { USER_AGENT, parseDuration, contentText, sha1 } from './util.js';
 import { fetchVia } from './proxy.js';
+import { quotaHints } from './quota.js';
 
 export class UpstreamError extends Error {
   constructor(kind, status, message, extra = {}) {
@@ -149,7 +150,7 @@ const CREDITS = /(?:insufficient|out of|no more|depleted|expired)[ _-](?:free |p
 const ENTITLEMENT = /entitl|(?:not|no longer) (?:available|included|allowed|enabled|supported) (?:on|for|in) (?:your|the|this|free)|(?:upgrade|paid plan|subscription) required|requires? (?:a )?(?:paid plan|subscription)|(?:no|denied|do not have|does not have) access to|permission denied for model/i;
 
 function retryAfterFrom(headers, text, metric) {
-  const h = headers?.get?.('retry-after') ?? headers?.get?.('x-ratelimit-reset-' + (metric || 'requests')) ?? headers?.get?.('x-ratelimit-reset') ?? headers?.get?.('ratelimit-reset');
+  const h = headers?.get?.('retry-after') ?? headers?.get?.('x-quota-reset') ?? headers?.get?.('x-ratelimit-reset-' + (metric || 'requests')) ?? headers?.get?.('x-ratelimit-reset') ?? headers?.get?.('ratelimit-reset');
   let ms = h != null ? parseDuration(h) : null;
   if (ms != null && ms > 10 * 365 * 86400e3) ms = null;
   if (ms == null && text) {
@@ -192,16 +193,21 @@ export function classify(status, text, headers, { hasTools, hasImages, anonymous
   if (status >= 400 && status < 500 && status !== 413) {
     // Some providers put the only useful signal in error.code or error.type.
     const signal = msg + ' ' + (String(text).match(/"(?:code|type|quotaId)"\s*:\s*"[^"]+"/g) || []).join(' ');
-    const period = WEEKLY.test(signal) ? 'weekly' : DAILY.test(signal) ? 'daily' : undefined;
-    const metric = /tokens?|\bTP[DW]\b/i.test(signal) ? 'tokens' : /requests?|\bRP[DW]\b/i.test(signal) ? 'requests' : undefined;
+    const tokenHeader = headers?.get?.('x-ratelimit-remaining-tokens') === '0' ||
+      (headers?.get?.('x-ratelimit-reset-tokens') && !headers?.get?.('x-ratelimit-reset-requests'));
+    const metricHint = /tokens?|\bTP[DW]\b/i.test(signal) ? 'tokens' :
+      /requests? (?:per|quota|limit)|\bRP[DW]\b/i.test(signal) ? 'requests' : tokenHeader ? 'tokens' : undefined;
+    const hints = quotaHints(signal, headers, metricHint);
+    const period = hints.rolling ? 'rolling' : WEEKLY.test(signal) ? 'weekly' : DAILY.test(signal) ? 'daily' : undefined;
+    const metric = metricHint || (hints.rolling ? 'tokens' : undefined);
     const retryAfterMs = retryAfterFrom(headers, text, metric);
     if (CREDITS.test(signal)) return new UpstreamError('credits', status, msg, { metric: 'credits', period, retryAfterMs });
     if (ENTITLEMENT.test(signal)) return new UpstreamError('entitlement', status, msg, { retryAfterMs });
     if (status === 402) return new UpstreamError('credits', status, msg, { metric: 'credits', period, retryAfterMs });
-    const calendarLimit = period && (status === 429 || /quota|limit|allowance|exhaust|exceed|used up/i.test(signal));
+    const periodLimit = period && (status === 429 || /quota|limit|allowance|exhaust|exceed|used up/i.test(signal));
     const exhausted = !BURST.test(signal) && /quota|monthly|allowance.{0,20}(?:exhausted|exceeded)/i.test(signal);
-    if (calendarLimit || exhausted) {
-      return new UpstreamError('quota', status, msg, { period, metric, retryAfterMs });
+    if (periodLimit || exhausted) {
+      return new UpstreamError('quota', status, msg, { ...hints, period, metric, retryAfterMs });
     }
     if (status === 429 || /rate[ _-]limit|too many requests/i.test(signal)) return new UpstreamError('rate_limit', status, msg, { retryAfterMs });
   }
@@ -244,6 +250,7 @@ function extractMessage(text) {
  * request (headers OK) — returns { events (async iterator), headers }.
  */
 export async function callChat(target, body, { signal, timeoutMs = 300000, connectTimeoutMs = 60000, hasTools, hasImages } = {}) {
+  if (signal?.aborted) throw new UpstreamError('aborted', 499, 'client disconnected');
   const ctrl = new AbortController();
   const onAbort = () => ctrl.abort(signal.reason);
   signal?.addEventListener('abort', onAbort, { once: true });
@@ -270,7 +277,7 @@ export async function callChat(target, body, { signal, timeoutMs = 300000, conne
   const events = ctype.includes('text/event-stream') || (body.stream && !ctype.includes('application/json'))
     ? parseSse(res, ctrl, cleanup)
     : parseJsonResponse(res, cleanup);
-  return { events, headers: res.headers, abort: () => ctrl.abort() };
+  return { events, headers: res.headers, abort: () => { ctrl.abort(); cleanup(); } };
 }
 
 // Some OpenAI-compatible providers return a successful HTTP response
@@ -304,7 +311,7 @@ async function* parseJsonResponse(res, cleanup) {
     const a = tc.function?.arguments;
     yield { t: 'tool_args', i: tc._i, v: typeof a === 'string' ? a : JSON.stringify(a ?? {}) };
   }
-  if (j.usage) yield { t: 'usage', in: j.usage.prompt_tokens || 0, out: j.usage.completion_tokens || 0 };
+  if (j.usage) yield { t: 'usage', in: j.usage.prompt_tokens, out: j.usage.completion_tokens, total: j.usage.total_tokens };
   yield { t: 'finish', reason: ch.finish_reason || (msg.tool_calls?.length ? 'tool_calls' : 'stop') };
 }
 
@@ -323,7 +330,7 @@ async function* parseSse(res, ctrl, cleanup) {
     let j;
     try { j = JSON.parse(payload); } catch { return; }
     if (j.error) throw embeddedError(j, res.headers);
-    if (j.usage && (j.usage.prompt_tokens || j.usage.completion_tokens)) yield { t: 'usage', in: j.usage.prompt_tokens || 0, out: j.usage.completion_tokens || 0 };
+    if (j.usage) yield { t: 'usage', in: j.usage.prompt_tokens, out: j.usage.completion_tokens, total: j.usage.total_tokens };
     for (const ch of j.choices || []) {
       if ((ch.index ?? 0) !== 0) continue;
       const d = ch.delta || ch.message || {};

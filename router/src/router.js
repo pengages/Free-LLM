@@ -396,6 +396,44 @@ function maxTokensFor(req, t) {
   return mt;
 }
 
+// Estimate the normalized payload, including tool schemas. Leave headroom
+// for framing and tokenizer differences. Bound the output sent upstream by
+// the same number held locally. Never silently shrink an explicit maximum.
+function reserveChat(t, body, explicitMax) {
+  const room = st.tokenRoom(t.rules);
+  let input = 0;
+  let output = 0;
+  if (Number.isFinite(room)) {
+    input = Math.max(1, Math.ceil(1.25 * (estimateTokens(body.messages) + estimateTokens(body.tools) +
+      estimateTokens(body.tool_choice) + estimateTokens(body.response_format))));
+    output = explicitMax ? Number(body.max_tokens) :
+      Math.min(room - input, body.max_tokens || Infinity, t.model.maxOutput || Infinity, 4096);
+    if (!Number.isSafeInteger(output) || output < 1 || output > room - input) return null;
+    body.max_tokens = output;
+  }
+  const release = st.reserveQuota(t.rules, input + output);
+  return release && { input, output, release };
+}
+
+// Total-only reports settle the total exactly, although the split remains
+// estimated. Missing components retain their hold or a larger observed estimate.
+export function reconcileTokens(usage, hold, prompt, generated) {
+  const valid = (v) => Number.isSafeInteger(v) && v >= 0;
+  const input = valid(usage?.in) && usage.in > 0 ? usage.in : null;
+  const output = valid(usage?.out) && usage.out > 0 ? usage.out : null;
+  const total = usage?.total;
+  if (valid(total) && total > 0 && total >= (input || 0) + (output || 0)) {
+    const tokensIn = input ?? (output == null ? Math.min(total, prompt) : total - output);
+    return { tokensIn, tokensOut: total - tokensIn, reported: total, quotaTokens: total };
+  }
+  return {
+    tokensIn: input ?? prompt,
+    tokensOut: output ?? generated,
+    quotaTokens: (input ?? Math.max(prompt, hold.input)) + (output ?? Math.max(generated, hold.output)),
+    reported: (input || 0) + (output || 0),
+  };
+}
+
 /**
  * Run a chat request. Async generator of normalised events:
  *   {t:'meta', provider, model, attempts}  (first, once a provider answered)
@@ -491,29 +529,39 @@ export async function* runChat(cfg, req, ctx = {}) {
     // An earlier attempt may just have exhausted a shared allowance.
     if (st.unavailableReason(slug, t.model.id, t.key.id, t)) continue;
     if ((perProvider[slug] || 0) >= providerCap) continue;
-    perProvider[slug] = (perProvider[slug] || 0) + 1;
-    tries++;
-    attempted.add(t.id);
-
     let strict = false;
     let shrunk = false;
     let streamUp = !st.modelFacts(slug, t.model.id).no_stream;
     let maxTok = maxTokensFor(req, t);
     for (let sub = 0; sub < 4; sub++) {
-      if (sub && st.quotaPause(t.rules)) break;
       const t0 = Date.now();
-      const release = st.reserveQuota(t.rules);
+      const body = buildBody(req, t, { strict, stream: streamUp, dropImages, maxTokens: maxTok });
+      const hold = reserveChat(t, body, req.max_tokens != null);
+      if (!hold) {
+        const reasons = skipped[slug] ||= {};
+        const reason = 'insufficient available quota for this request';
+        reasons[reason] = (reasons[reason] || 0) + 1;
+        break;
+      }
+      if (!sub) {
+        perProvider[slug] = (perProvider[slug] || 0) + 1;
+        tries++;
+        attempted.add(t.id);
+      }
       let settled = false;
+      let upstream;
+      let complete = false;
+      ctx.signal?.addEventListener('abort', hold.release, { once: true });
       try {
-        const body = buildBody(req, t, { strict, stream: streamUp, dropImages, maxTokens: maxTok });
-        const { events, headers } = await callChat(t, body, {
+        upstream = await callChat(t, body, {
           signal: ctx.signal,
           timeoutMs: (cfg.request_timeout_s || 300) * 1000,
           connectTimeoutMs: (cfg.first_token_timeout_s || 60) * 1000,
           hasTools: req._hasTools,
           hasImages: req._hasImages && !dropImages,
         });
-        st.recordRateHeaders(slug, t.key.id, headers);
+        const { events, headers } = upstream;
+        st.recordRateHeaders(slug, t.key.id, headers, t.rules);
         // Pull events until the first meaningful one: only then are we committed.
         const it = events[Symbol.asyncIterator]();
         const buffered = [];
@@ -533,6 +581,7 @@ export async function* runChat(cfg, req, ctx = {}) {
         log.ttft = ttft;
         st.setSticky(req._sticky, t.id, cfg.sticky_minutes);
         yield { t: 'meta', provider: slug, providerName: t.provider.name, model: t.model.id, attempts: log.attempts, guest: t.key.anonymous };
+        if (ctx.signal?.aborted) return;
 
         const think = cfg.strip_think_tags !== false ? thinkStripper() : null;
         const rescue = toolRescuer(req._toolNames);
@@ -545,7 +594,10 @@ export async function* runChat(cfg, req, ctx = {}) {
           for (const p of parts) for (const q of rescue.push(p)) { record.push(q); yield q; }
         };
         const handle = function* (ev) {
-          if (ev.t === 'usage') { usage = ev; return; }
+          if (ev.t === 'usage') {
+            usage = { in: ev.in ?? usage?.in, out: ev.out ?? usage?.out, total: ev.total ?? usage?.total };
+            return;
+          }
           if (ev.t === 'finish') { finish = ev.reason; return; }
           if (ev.t === 'tool_start') sawTool = true;
           if (ev.t === 'text') { yield* emitText(ev); return; }
@@ -561,6 +613,7 @@ export async function* runChat(cfg, req, ctx = {}) {
           }
         } catch (e) {
           // Mid-stream failure: we can't switch provider any more — tell the client.
+          if (ctx.signal?.aborted) return;
           st.recordFailure(slug, t.model.id, t.key.id, e.kind || 'network', { ...e, message: e.message, rules: t.rules });
           settled = true;
           Object.assign(log.attempts.at(-1), { ok: false, kind: e.kind || 'network' });
@@ -573,13 +626,19 @@ export async function* runChat(cfg, req, ctx = {}) {
         for (const e of rs.events) { record.push(e); yield e; }
         if (rs.rescued) { sawTool = true; finish = 'tool_calls'; }
         if (sawTool && finish === 'stop') finish = 'tool_calls';
-        const outEst = estimateTokens(record.filter((e) => e.t === 'text' || e.t === 'tool_args').map((e) => e.v).join(''));
-        const u = { t: 'usage', in: usage?.in || req._promptTokens, out: usage?.out || outEst };
+        if (ctx.signal?.aborted) return;
+        complete = true;
+        const outEst = estimateTokens(record.filter((e) => ['text', 'tool_args', 'reasoning'].includes(e.t)).map((e) => e.v).join(''));
+        const counts = reconcileTokens(usage, hold, req._promptTokens, outEst);
+        const u = { t: 'usage', in: counts.tokensIn, out: counts.tokensOut };
         const total = Date.now() - t0;
         if (sawTool) st.recordToolsOk(slug, t.model.id);
-        st.recordSuccess(slug, t.model.id, t.key.id, { latency: total, ttft, tokensIn: u.in, tokensOut: u.out, rules: t.rules });
+        st.recordSuccess(slug, t.model.id, t.key.id, { latency: total, ttft, ...counts, rules: t.rules });
+        log.tokens_reported = counts.reported;
+        log.tokens_estimated = u.in + u.out - counts.reported;
+        log.quota_tokens = counts.quotaTokens;
         settled = true;
-        release();
+        hold.release();
         record.push(u);
         yield u;
         record.push({ t: 'finish', reason: finish });
@@ -619,7 +678,9 @@ export async function* runChat(cfg, req, ctx = {}) {
         if (kind === 'context' && ++contextFails <= 12) tries--;
         break;
       } finally {
-        release();
+        ctx.signal?.removeEventListener('abort', hold.release);
+        hold.release();
+        if (!complete) upstream?.abort();
         if (!settled) st.recordRetry(slug, t.model.id, 'aborted');
       }
     }
@@ -727,13 +788,18 @@ export async function runEmbeddings(cfg, body, ctx = {}) {
   let attempts = 0;
   for (const t of ordered) {
     if (st.unavailableReason(t.provider.slug, t.model.id, t.key.id, t)) continue;
-    if (++attempts > (cfg.max_attempts || 8)) break;
-    const release = st.reserveQuota(t.rules);
+    if (attempts >= (cfg.max_attempts || 8)) break;
+    const input = Number.isFinite(st.tokenRoom(t.rules)) ? Math.max(1, Math.ceil(req._promptTokens * 1.25)) : req._promptTokens;
+    const release = st.reserveQuota(t.rules, input);
+    if (!release) continue;
+    attempts++;
     const t0 = Date.now();
     try {
       const { json, headers } = await callJson(t, '/embeddings', { ...body, model: t.model.id }, { signal: ctx.signal });
-      st.recordRateHeaders(t.provider.slug, t.key.id, headers);
-      st.recordSuccess(t.provider.slug, t.model.id, t.key.id, { latency: Date.now() - t0, tokensIn: json.usage?.prompt_tokens || req._promptTokens, rules: t.rules });
+      st.recordRateHeaders(t.provider.slug, t.key.id, headers, t.rules);
+      const tokens = json.usage?.total_tokens ?? json.usage?.prompt_tokens;
+      const reported = Number.isSafeInteger(tokens) && tokens > 0 ? tokens : 0;
+      st.recordSuccess(t.provider.slug, t.model.id, t.key.id, { latency: Date.now() - t0, tokensIn: reported || req._promptTokens, quotaTokens: reported || input, reported, rules: t.rules });
       logRequest(cfg, { id: uid('req_', 16), ts: new Date().toISOString(), endpoint: 'embeddings', requested: body.model || 'auto', served: `${t.provider.slug}/${t.model.id}`, status: 200, ms: Date.now() - t0 });
       return { ...json, model: `${t.provider.slug}/${t.model.id}` };
     } catch (e) {
@@ -844,20 +910,23 @@ export async function probeGuests(cfg) {
   let probed = 0;
   const probeOne = async (t) => {
     if (st.unavailableReason(t.provider.slug, t.model.id, t.key.id, t)) return;
-    const release = st.reserveQuota(t.rules);
+    const body = buildBody({ messages: [{ role: 'user', content: 'Reply with: OK' }] }, t, { maxTokens: 8 });
+    const hold = reserveChat(t, body, true);
+    if (!hold) return;
     probed++;
     st.modelFacts(t.provider.slug, t.model.id).probed_at = Date.now();
     const t0 = Date.now();
     try {
-      const { events, headers } = await callChat(t, buildBody({ messages: [{ role: 'user', content: 'Reply with: OK' }] }, t, { maxTokens: 8 }), { timeoutMs: 30000, connectTimeoutMs: 20000 });
-      st.recordRateHeaders(t.provider.slug, t.key.id, headers);
+      const { events, headers } = await callChat(t, body, { timeoutMs: 30000, connectTimeoutMs: 20000 });
+      st.recordRateHeaders(t.provider.slug, t.key.id, headers, t.rules);
       let usage;
       for await (const e of events) if (e.t === 'usage') usage = e;
-      st.recordSuccess(t.provider.slug, t.model.id, t.key.id, { latency: Date.now() - t0, tokensIn: usage?.in, tokensOut: usage?.out, rules: t.rules });
+      const counts = reconcileTokens(usage, hold, estimateTokens(body.messages), 1);
+      st.recordSuccess(t.provider.slug, t.model.id, t.key.id, { latency: Date.now() - t0, ...counts, rules: t.rules });
     } catch (e) {
       st.recordFailure(t.provider.slug, t.model.id, t.key.id, e.kind || 'network', { ...e, message: e.message, rules: t.rules });
     } finally {
-      release();
+      hold.release();
     }
   };
   const worker = async (list) => {

@@ -335,5 +335,13 @@
   "Next eligible": "Prochaine disponibilité",
   "Now": "Maintenant",
   "No automatic reset": "Aucune réinitialisation automatique",
-  "Attempts": "Tentatives"
+  "Attempts": "Tentatives",
+  "Provider reported {n}": "Déclaré par le fournisseur {n}",
+  "Estimated {n}": "Estimation {n}",
+  "Legacy total {n}": "Ancien total {n}",
+  "Reserved {n}": "Réservé {n}",
+  "Last replenishment {date}": "Dernière recharge le {date}",
+  "Restore credits": "Rétablir les crédits",
+  "Has the provider fully restored these credits? This records an adjustment for {entry} only.": "Le fournisseur a-t-il intégralement rétabli ces crédits ? Seul le solde de {entry} sera ajusté.",
+  "Credit adjustment recorded": "Ajustement des crédits enregistré"
 }

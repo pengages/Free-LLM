@@ -2,8 +2,8 @@
 // learned limits and stats survive restarts.
 import fs from 'node:fs';
 import { PATHS } from './config.js';
-import { now, dayKey, parseDuration } from './util.js';
-import { charge, exhaust, pruneQuotas, quotaRules, quotaStatus } from './quota.js';
+import { now, dayKey, parseDuration, sha1, HttpError } from './util.js';
+import { charge, exhaust, pruneQuotas, quotaRules, quotaStatus, quotaHints } from './quota.js';
 
 const EWMA = 0.3;
 const MAX_DAYS = 31;
@@ -34,7 +34,7 @@ export function loadState() {
 }
 
 export function saveState() {
-  if (!dirty) return;
+  if (!dirty) return true;
   const t = now();
   pruneQuotas(S.quotas, t);
   for (const [k, v] of Object.entries(S.sticky)) if (v.until < t) delete S.sticky[k];
@@ -42,7 +42,8 @@ export function saveState() {
     fs.writeFileSync(PATHS.state + '.tmp', JSON.stringify(S));
     fs.renameSync(PATHS.state + '.tmp', PATHS.state);
     dirty = false;
-  } catch { /* Keep dirty so the next autosave retries a transient failure. */ }
+    return true;
+  } catch { return false; } // Keep dirty so a transient failure is retried.
 }
 
 export function startStateAutosave() {
@@ -169,19 +170,50 @@ export function dayRecords(days = 7) {
 
 // ---------- queries used by the router ----------
 
-// In-flight requests reserve the last request/credit without persisting a
-// charge. A failure or a closed stream releases it in the caller's finally.
+// Only settled usage survives a restart. Pending holds are token amounts
+// for token rules and counts for request and fixed-price credit rules.
 const pending = new Map();
-export function reserveQuota(rules) {
-  const ids = rules.filter((q) => q.limit && q.metric !== 'tokens').map((q) => q.id);
-  for (const id of ids) pending.set(id, (pending.get(id) || 0) + 1);
+
+export function tokenRoom(rules, t = now()) {
+  let room = Infinity;
+  for (const q of rules) {
+    if (!q.limit || q.metric !== 'tokens') continue;
+    const row = quotaStatus(S.quotas, q, t, pending.get(q.id));
+    if (row.kind) return 0;
+    room = Math.min(room, q.limit - row.used - row.reserved);
+  }
+  return room;
+}
+
+// Check every affected bucket before touching any. No await between the
+// checks and the increments, even when two requests share multiple limits.
+export function reserveQuota(rules, tokens = 0) {
+  const t = now();
+  const holds = new Map();
+  for (const q of rules) {
+    const row = quotaStatus(S.quotas, q, t, pending.get(q.id));
+    if (row?.kind) return null;
+    if (!q.limit) continue;
+    if (q.metric === 'tokens' && (!Number.isSafeInteger(tokens) || tokens < 1 || tokens > q.limit - row.used - row.reserved)) return null;
+    holds.set(q.id, q.metric === 'tokens' ? tokens : 1);
+  }
+  for (const [id, amount] of holds) pending.set(id, (pending.get(id) || 0) + amount);
   return () => {
-    for (const id of ids.splice(0)) {
-      const left = pending.get(id) - 1;
+    for (const [id, amount] of holds) {
+      const left = pending.get(id) - amount;
       if (left) pending.set(id, left);
       else pending.delete(id);
     }
+    holds.clear();
   };
+}
+
+function creditVersion(q, entry) {
+  return sha1(JSON.stringify([q.id, q.limit, q.credits_per_request, entry.used, entry.reported_at, entry.adjustments?.length]));
+}
+
+function isPromotion(q) {
+  return q.period === 'lifetime' && q.metric === 'credits';
 }
 
 export function quotaReport(targets) {
@@ -189,10 +221,42 @@ export function quotaReport(targets) {
   const rows = new Map();
   for (const target of targets) {
     for (const q of target.rules) {
-      if (!rows.has(q.id)) rows.set(q.id, quotaStatus(S.quotas, q, t, pending.get(q.id)));
+      if (rows.has(q.id)) continue;
+      const row = quotaStatus(S.quotas, q, t, pending.get(q.id));
+      if (row && isPromotion(q)) {
+        const entry = S.quotas[q.id];
+        row.id = sha1(q.id);
+        row.adjustments = entry?.adjustments || [];
+        if (row.status === 'exhausted' && entry && !row.reserved) row.version = creditVersion(q, entry);
+      }
+      rows.set(q.id, row);
     }
   }
   return [...rows.values()].filter(Boolean);
+}
+
+// The administrator attests that the provider has restored the full balance.
+// Resolve only active, exhausted lifetime credit rules. No arbitrary ledger writes.
+export function replenishCredits(targets, { id, version, confirm }) {
+  if (confirm !== true || !id || !version) throw new HttpError(400, 'Confirm the restored provider balance and select a credit entry.');
+  const q = targets.flatMap((t) => t.rules).find((r) => isPromotion(r) && sha1(r.id) === id);
+  if (!q) throw new HttpError(404, 'Unknown lifetime credit allowance.');
+  const entry = S.quotas[q.id];
+  const t = now();
+  if (!entry || pending.has(q.id) || quotaStatus(S.quotas, q, t)?.status !== 'exhausted' || creditVersion(q, entry) !== version) {
+    throw new HttpError(409, 'Credit status changed. Refresh Activity before confirming.');
+  }
+  const adjustment = {
+    at: t, action: 'admin_replenishment', used_before: entry.used || 0, used_after: 0,
+    limit: q.limit ?? null, reported_at: entry.reported_at ?? null, provider_blocked: entry.blocked_until === null,
+  };
+  S.quotas[q.id] = { used: 0, reset_at: null, adjustments: [...(entry.adjustments || []), adjustment] };
+  dirty = true;
+  if (!saveState()) {
+    S.quotas[q.id] = entry;
+    throw new HttpError(500, 'Could not save credit adjustment. Balance unchanged.');
+  }
+  return adjustment;
 }
 
 export function quotaPause(rules, t = now()) {
@@ -262,7 +326,7 @@ export function learnedContext(p, m) {
 
 // ---------- recording outcomes ----------
 
-export function recordSuccess(p, m, k, { latency, ttft, tokensIn = 0, tokensOut = 0, rules = [] }) {
+export function recordSuccess(p, m, k, { latency, ttft, tokensIn = 0, tokensOut = 0, reported = 0, quotaTokens = tokensIn + tokensOut, rules = [] }) {
   dirty = true;
   const tg = target(p, m, k);
   tg.ok++;
@@ -280,7 +344,7 @@ export function recordSuccess(p, m, k, { latency, ttft, tokensIn = 0, tokensOut 
   const mf = S.models[mk(p, m)];
   if (mf?.dead_until) delete mf.dead_until;
   bumpDay(p, m, true, tokensIn, tokensOut, latency);
-  charge(S.quotas, rules, tokensIn + tokensOut, now());
+  charge(S.quotas, rules, quotaTokens, now(), reported);
 }
 
 // A repair retry counts as an upstream failure, without penalizing the
@@ -307,7 +371,8 @@ export function promptCap(p, m, k) {
  *       'timeout' | 'bad_request' | 'no_tools' | 'no_vision' | 'context' | 'empty'
  * For 'context', promptCap is the largest prompt (estimated tokens) worth sending again.
  */
-export function recordFailure(p, m, k, kind, { message = '', retryAfterMs = null, maxTokens = null, ctx = null, promptCap: cap = null, rules, period, metric } = {}) {
+export function recordFailure(p, m, k, kind, details = {}) {
+  const { message = '', retryAfterMs = null, maxTokens = null, ctx = null, promptCap: cap = null, rules } = details;
   dirty = true;
   const t = now();
   const tg = target(p, m, k);
@@ -325,7 +390,7 @@ export function recordFailure(p, m, k, kind, { message = '', retryAfterMs = null
       break;
     case 'quota':
     case 'credits':
-      exhaust(S.quotas, rules || quotaRules(p, m, { id: k }), kind, { retryAfterMs, period, metric }, t);
+      exhaust(S.quotas, rules || quotaRules(p, m, { id: k }), kind, details, t);
       break;
     case 'entitlement':
       tg.cooldown_until = t + (retryAfterMs ?? 24 * 3600e3);
@@ -377,7 +442,7 @@ export function recordFailure(p, m, k, kind, { message = '', retryAfterMs = null
 }
 
 /** Remember x-ratelimit-* headers so we stop *before* hitting the wall. */
-export function recordRateHeaders(p, k, headers) {
+export function recordRateHeaders(p, k, headers, rules) {
   const get = (n) => headers.get(n);
   const rem = get('x-ratelimit-remaining-requests') ?? get('x-ratelimit-remaining') ?? get('ratelimit-remaining');
   const tokens = get('x-ratelimit-remaining-tokens');
@@ -385,12 +450,19 @@ export function recordRateHeaders(p, k, headers) {
   const reset = get('x-ratelimit-reset-requests') ?? get('x-ratelimit-reset') ?? get('ratelimit-reset');
   const kf = keyFacts(p, k);
   const t = now();
+  const hints = tokens === '0' && rules && quotaHints('', headers, 'tokens');
+  if (hints?.rolling) {
+    exhaust(S.quotas, rules, 'quota', {
+      ...hints, metric: 'tokens', period: 'rolling',
+      retryAfterMs: parseDuration(get('x-quota-reset') ?? get('x-ratelimit-reset-tokens') ?? get('x-ratelimit-reset')),
+    }, t);
+  }
   kf.rl = {
     remaining_requests: rem == null ? kf.rl?.remaining_requests ?? null : Number(rem),
     limit_requests: Number(get('x-ratelimit-limit-requests') ?? get('x-ratelimit-limit') ?? NaN) || null,
     remaining_tokens: tokens == null ? kf.rl?.remaining_tokens ?? null : Number(tokens),
     reset_at: rem == null ? kf.rl?.reset_at ?? 0 : t + (parseDuration(reset) ?? 60e3),
-    tokens_reset_at: tokens == null ? kf.rl?.tokens_reset_at ?? 0 : t + (parseDuration(get('x-ratelimit-reset-tokens') ?? reset) ?? 60e3),
+    tokens_reset_at: hints?.rolling ? 0 : tokens == null ? kf.rl?.tokens_reset_at ?? 0 : t + (parseDuration(get('x-ratelimit-reset-tokens') ?? reset) ?? 60e3),
     seen_at: t,
   };
   dirty = true;

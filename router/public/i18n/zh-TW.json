@@ -335,5 +335,13 @@
   "Next eligible": "下次可用時間",
   "Now": "現在",
   "No automatic reset": "不自動重設",
-  "Attempts": "嘗試次數"
+  "Attempts": "嘗試次數",
+  "Provider reported {n}": "供應商回報 {n}",
+  "Estimated {n}": "估算 {n}",
+  "Legacy total {n}": "歷史合計 {n}",
+  "Reserved {n}": "已預留 {n}",
+  "Last replenishment {date}": "上次補充 {date}",
+  "Restore credits": "恢復額度",
+  "Has the provider fully restored these credits? This records an adjustment for {entry} only.": "供應商已全額恢復這些額度嗎？僅為 {entry} 記錄調整。",
+  "Credit adjustment recorded": "已記錄額度調整"
 }

@@ -289,6 +289,10 @@ async function admin(cfg, req, res, p, body) {
     saveConfig(cfg);
     return sendJson(res, 200, { ok: true });
   }
+  if (p === 'quotas/replenish' && m === 'POST') {
+    const targets = [...allTargets(cfg), ...allTargets(cfg, 'embedding')];
+    return sendJson(res, 200, { ok: true, adjustment: st.replenishCredits(targets, body) });
+  }
   if (p === 'usage' && m === 'GET') {
     const days = Number(new URL(req.url, 'http://x').searchParams.get('days') || 7);
     const report = usageReport(st.dayRecords(Math.min(31, Math.max(1, days))), catalog()?.providers || new Map());
